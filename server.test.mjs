@@ -447,6 +447,31 @@ test('Claude Desktop clears an alert when the owner answers a card',t=>{
   assert.deepEqual(alerts(),[]);
 });
 
+test('Claude Desktop flags a finished turn whose summary asks the user to act',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-claude-summary-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const records=join(home,'Library/Application Support/Claude/claude-code-sessions/account/team');
+  const project=join(home,'.claude/projects/project');
+  for(const dir of [records,project])mkdirSync(dir,{recursive:true});
+  writeFileSync(join(project,'private.jsonl'),'');
+  const at=Date.now()-30000;
+  const record=(fields)=>writeFileSync(join(records,'local_private.json'),JSON.stringify({
+    recordKind:'ccd',cliSessionId:'private',isArchived:false,lastAssistantUuid:'turn-2',lastTurnEdgeAt:at,
+    postTurnSummary:JSON.stringify({status_category:'blocked',needs_action:'answer the open questions'}),postTurnSummaryFor:'turn-2',...fields
+  }));
+  const alerts=()=>activityReader(home,{desktop:true})().c?.tasks.map(t=>t.needs+':'+t.thread)??[];
+  record({latestUserFrameAt:at-5000});
+  assert.deepEqual(alerts(),['INPUT:local_private']);
+  record({latestUserFrameAt:at+1000});
+  assert.deepEqual(alerts(),[]);
+  record({latestUserFrameAt:at-5000,postTurnSummaryFor:'turn-1'});
+  assert.deepEqual(alerts(),[]);
+  record({latestUserFrameAt:at-5000,postTurnSummary:JSON.stringify({status_category:'completed',needs_action:''})});
+  assert.deepEqual(alerts(),[]);
+  record({latestUserFrameAt:at-5000,isArchived:true});
+  assert.deepEqual(alerts(),[]);
+});
+
 test('Codex requires a pending question, matches multi-question replies, and clears on stop',t=>{
   const home=mkdtempSync(join(tmpdir(),'magi-input-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));

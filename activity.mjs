@@ -154,7 +154,7 @@ function codexLog(){
 
 function desktopAsks(home,cache,seen,now){
   const root=join(home,'Library','Application Support','Claude','claude-code-sessions');
-  const asks=new Map(),local=new Map();
+  const asks=new Map(),waits=new Map(),local=new Map();
   function scan(dir,depth){
     for(const file of entries(dir)){
       const path=join(dir,file.name);
@@ -165,22 +165,27 @@ function desktopAsks(home,cache,seen,now){
         const {mtimeMs,size,ino}=statSync(path);
         let item=cache.get(path);
         if(!item||item.mtimeMs!==mtimeMs||item.size!==size||item.ino!==ino){
-          const {recordKind,isArchived,cliSessionId,standingAsk}=JSON.parse(readFileSync(path,'utf8'));
+          const {recordKind,isArchived,cliSessionId,standingAsk,postTurnSummary,postTurnSummaryFor,lastAssistantUuid,lastTurnEdgeAt,latestUserFrameAt}=JSON.parse(readFileSync(path,'utf8'));
           item={mtimeMs,size,ino};
           if(recordKind==='ccd'&&isArchived===false&&typeof cliSessionId==='string'&&cliSessionId){
             item.log=cliSessionId+'.jsonl';
             item.id=file.name.slice(0,-5);
             item.at=standingAsk?.at;
+            // The app's summary of the latest turn names an action for the user, and no message came after that turn.
+            let summary;
+            try{summary=typeof postTurnSummary==='string'?JSON.parse(postTurnSummary):postTurnSummary}catch{}
+            if(summary?.needs_action&&postTurnSummaryFor&&postTurnSummaryFor===lastAssistantUuid&&!(latestUserFrameAt>=lastTurnEdgeAt))item.wait=lastTurnEdgeAt;
           }
           cache.set(path,item);
         }
         if(item.log)local.set(item.log,item.id);
         if(Number.isSafeInteger(item.at)&&item.at>0&&item.at<=now)asks.set(item.log,item.at);
+        if(Number.isSafeInteger(item.wait)&&item.wait>0&&item.wait<=now)waits.set(item.log,item.wait);
       }catch{continue}
     }
   }
   scan(root,2);
-  return {asks,local};
+  return {asks,waits,local};
 }
 
 function recordClaudeWake(threads,content){
@@ -244,7 +249,7 @@ function unanswered(threads,at){
 }
 
 // local maps a CLI log to its Claude app session, so an alert can open that chat.
-function claudeActivity(root,read,now,{asks,local},list){
+function claudeActivity(root,read,now,{asks,waits,local},list){
   const states=[],recent=new Map(),dir=join(root,'sessions');
   for(const file of entries(dir)){
     if(!file.isFile()||!/^\d+\.json$/.test(file.name))continue;
@@ -254,6 +259,7 @@ function claudeActivity(root,read,now,{asks,local},list){
       if(kind!=='interactive'||file.name!==pid+'.json'||!Number.isFinite(at)||!running(pid))continue;
       if(status==='waiting'&&['permission prompt','input needed'].includes(waitingFor)){
         asks.delete(sessionId+'.jsonl');
+        waits.delete(sessionId+'.jsonl');
         states.push({busy:true,at:at/1000,kind:'WAITING',needs:waitingFor==='permission prompt'?'APPROVAL':'INPUT',thread:local.get(sessionId+'.jsonl')});
         continue;
       }
@@ -263,22 +269,23 @@ function claudeActivity(root,read,now,{asks,local},list){
       if(sessionId&&(state.busy||now-at<4000))recent.set(sessionId+'.jsonl',state);
     }catch{continue}
   }
-  if(recent.size||asks.size){
+  if(recent.size||asks.size||waits.size){
     const projects=join(root,'projects');
     for(const project of list(projects)){
       if(!project.isDirectory())continue;
       const folder=join(projects,project.name);
       for(const file of list(folder)){
         const session=recent.get(file.name);
-        const ask=asks.get(file.name);
-        if((!session&&!ask)||!file.isFile())continue;
+        const ask=asks.get(file.name),wait=waits.get(file.name);
+        if((!session&&!ask&&!wait)||!file.isFile())continue;
         try{
           const path=join(folder,file.name);
           const task=read(path,statSync(path),claudeLog,/"type"\s*:\s*"(?:assistant|user|queue-operation|queued_command)"/);
           if(session&&task.changed>=session.at-2)Object.assign(session,task);
-          if(unanswered(task.threads,ask)){
+          const asked=wait??(unanswered(task.threads,ask)?ask:null);
+          if(asked){
             if(session?.busy)Object.assign(session,{needs:'INPUT',thread:local.get(file.name)});
-            else states.push({busy:true,at:ask/1000,kind:'WAITING',needs:'INPUT',thread:local.get(file.name)});
+            else states.push({busy:true,at:asked/1000,kind:'WAITING',needs:'INPUT',thread:local.get(file.name)});
           }
         }catch{continue}
       }
@@ -421,7 +428,7 @@ export function activityReader(home=homedir(),{desktop=false}={}){
     }
     scan(join(home,'.codex','sessions'),'x',3);
     scan(join(home,'.gemini','antigravity-cli','log'),'g');
-    const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),local:new Map()};
+    const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),waits:new Map(),local:new Map()};
     const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions,list);
     for(const file of cache.keys())if(!seen.has(file))cache.delete(file);
     return {c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
