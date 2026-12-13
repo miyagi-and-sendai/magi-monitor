@@ -1,6 +1,6 @@
 # MAGI Monitor
 
-Claude Code, Codex CLI, Gemini(agy) CLI가 지금 무엇을 하고 있는지, Claude가 다른 두 모델에 어떤 일을 맡겼는지 한 화면에 보여 주는 macOS 데스크톱 모니터입니다. 세 모델의 로컬 로그를 읽기만 하고, 원본 파일에는 쓰지 않습니다.
+Claude Code, Codex CLI, Gemini(agy) CLI가 지금 무엇을 하고 있는지, Claude가 다른 두 모델에 어떤 일을 맡겼는지 한 화면에 보여 주는 macOS 데스크톱 모니터입니다.
 
 <p align="center"><img src="docs/magi-demo.webp" width="480" alt="MAGI Monitor 데모: 위임, 응답요구, 호출 실패와 재요청, 정상화"></p>
 
@@ -14,10 +14,10 @@ Claude Code, Codex CLI, Gemini(agy) CLI가 지금 무엇을 하고 있는지, Cl
 ## 주요 기능
 
 - **작업 상태:** 세 모델의 작업 종류를 실시간으로 표시합니다. CODING, READING, SEARCHING, EXECUTING, DELEGATING, WAITING 등이 있습니다. 여러 세션이 동시에 돌면 세션 수도 함께 보여 줍니다.
-- **위임 추적:** Claude가 `codex exec`, `codex review`, `agy -p`로 맡긴 일을 연결선 위의 화살표로 보여 줍니다. 결과를 기다리는 위임은 해당 노드 안에 육각형 하나로 쌓입니다. 육각형은 요청 화살표가 도착한 뒤 나타납니다.
+- **위임 추적:** Claude가 `codex exec`, `codex review`, `agy -p`로 맡긴 일을 연결선 위의 화살표로 보여 줍니다. 결과를 기다리는 위임은 해당 노드 안에 육각형 하나로 쌓입니다. 
 - **응답요구와 승인요구:** 사용자가 답하거나 승인해야 하면 노드 안쪽에 경고 띠가 생기고 応答要求 또는 承認要求 라벨이 뜹니다. 라벨을 누르면 그 대화가 바로 열립니다. Claude는 해당 Code 세션, Codex는 해당 대화로 갑니다.
-- **결과 표시:** 응답이 오면 DONE, STANDBY, IDLE 순서로 바뀝니다. 호출이 실패하면 노드 전체가 붉게 표시됩니다. 응답을 확인하지 못한 경우에는 UNKNOWN을 표시하고, 성공이나 실패를 추측하지 않습니다.
-- **잔여 한도:** [CodexBar](https://github.com/steipete/CodexBar)가 설치되어 있으면 각 모델의 5시간·주간 한도 중 남은 비율이 낮은 쪽을 바로 표시합니다.
+- **결과 표시:** 응답이 오면 DONE, STANDBY, IDLE 순서로 바뀝니다. 호출이 실패하면 노드 전체가 붉게 표시됩니다. 응답을 확인하지 못한 경우에는 UNKNOWN을 표시합니다.
+- **잔여 한도:** [CodexBar](https://github.com/steipete/CodexBar)가 설치되어 있으면 각 모델의 5시간·주간 한도 중 남은 비율이 낮은 쪽을 표시합니다.
 - **가벼운 실행:** 아무 작업이 없을 때는 화면을 다시 그리지 않습니다. 대기 상태의 CPU 사용량은 0.1% 안팎입니다. 수집기가 멈추거나 종료되면 자동으로 다시 시작합니다.
 
 ## 요구 사항
