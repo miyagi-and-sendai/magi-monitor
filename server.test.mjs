@@ -43,7 +43,47 @@ test('do not attribute shared output or follow file references',()=>{
   ingest(result('multi','unattributable'));
   assert.equal(calls.length,2);
   assert.equal(calls[1].prompt,'요청 본문 미확인');
-  assert(calls.every(c=>c.mode==='unknown'&&!c.body.includes('unattributable')));
+  // The detached Codex review stays open; it waits for its own Codex run.
+  assert.equal(calls[0].detached,true);
+  assert.equal(calls[0].end,undefined);
+  assert.equal(calls[1].mode,'unknown');
+  assert(!calls[1].body.includes('unattributable'));
+});
+test('detached codex exec: cd, -C, cat >> prompt, and 2>&1 is not a detach',()=>{
+  const {ingest,calls}=transcript();
+  const cmd=[
+    "S=/tmp/s; cat $S/common.txt > $S/t.txt && cat >> $S/t.txt <<'EOF'",
+    '[DELEGATED] 작업 본문',
+    'EOF',
+    'cd /work/repo && (codex exec -C .worktrees/ms -s workspace-write -o $S/t.md "$(cat $S/t.txt)" < /dev/null > $S/t.log 2>&1 &); sleep 2',
+    'codex exec -C /work/other "[DELEGATED] 전경" > /tmp/o.log 2>&1'
+  ].join('\n');
+  ingest({...use('d',cmd),cwd:'/home/u'});
+  ingest(result('d','12345'));
+  assert.equal(calls.length,2);
+  assert.deepEqual([calls[0].detached,calls[0].dir,calls[0].end],[true,'/work/repo/.worktrees/ms',undefined]);
+  assert.equal(calls[0].prompt,'[DELEGATED] 작업 본문');
+  assert.equal(calls[1].detached,undefined);
+  assert.equal(calls[1].mode,'unknown');
+});
+test('a detached codex exec closes when its Codex run completes',t=>{
+  const root=mkdtempSync(join(tmpdir(),'magi-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(join(root,'project'));
+  const start=Date.now()-2*3600_000,iso=ms=>new Date(ms).toISOString();
+  const launch={...use('d','cd /w && (codex exec -C a "[DELEGATED] 긴 작업" > l 2>&1 &)'),timestamp:iso(start)};
+  writeFileSync(join(root,'project','s.jsonl'),JSON.stringify(launch)+'\n'+JSON.stringify({...result('d','1'),timestamp:iso(start+2000)})+'\n');
+  const read=reader(root);
+  const other={start:start/1000+5,cwd:'/w/b'},run={start:start/1000+8,cwd:'/w/a'};
+  let events=read(Date.now(),undefined,[other,run]);
+  assert.equal(events.length,1,'running for two hours, still open');
+  assert.equal(events[0][6],null);
+  assert.equal(read(Date.now(),undefined,[])[0][6],'unknown','no run found: expires after an hour');
+  Object.assign(run,{end:start/1000+3000,aborted:false,reply:'완료 보고'});
+  events=read(Date.now(),undefined,[other,run]);
+  assert.deepEqual(events.map(e=>[e[2],e[3],e[5],e[6]]),[['c','x','[DELEGATED] 긴 작업',null],['x','c','완료 보고','done']]);
+  assert.equal(events[1][0],start/1000+3000);
+  assert.equal(read(Date.now(),undefined,[])[1]?.[6],'done','result kept after the run leaves the scan');
 });
 test('read new UTF-8 lines once, expire unfinished calls, handle truncated logs',t=>{
   const root=mkdtempSync(join(tmpdir(),'magi-'));
@@ -515,4 +555,24 @@ test('Codex requires a pending question, matches multi-question replies, and cle
   assert.equal(ingest({type:'message',role:'assistant',content:[{text:'질문인가요?'}]}),undefined);
   request(name,'q3');output('q3',true);
   assert.equal(event('task_complete'),undefined);
+});
+test('Codex reader reports codex exec runs without putting them in the JSON',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const dir=join(home,'.codex','sessions','2026','12','13');
+  mkdirSync(dir,{recursive:true});
+  const at=s=>new Date(Date.now()-60_000+s*1000).toISOString();
+  const line=(s,type,payload)=>JSON.stringify({timestamp:at(s),type,payload})+'\n';
+  writeFileSync(join(dir,'rollout-exec.jsonl'),
+    line(0,'session_meta',{originator:'codex_exec',source:'exec',cwd:'/w/a'})+
+    line(1,'event_msg',{type:'task_started'})+
+    line(9,'event_msg',{type:'task_complete',last_agent_message:'끝'}));
+  writeFileSync(join(dir,'rollout-guard.jsonl'),
+    line(0,'session_meta',{originator:'codex_exec',source:{subagent:{other:'guardian'}},cwd:'/w/a'})+
+    line(1,'event_msg',{type:'task_started'}));
+  const act=activityReader(home)();
+  assert.equal(act.execs.length,1);
+  assert.deepEqual([act.execs[0].cwd,act.execs[0].reply,act.execs[0].aborted],['/w/a','끝',false]);
+  assert.equal(act.execs[0].end-act.execs[0].start,9);
+  assert(!JSON.stringify(act).includes('execs'));
 });

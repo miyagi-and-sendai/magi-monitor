@@ -86,7 +86,7 @@ function toolKind(name,input){
 }
 
 function codexLog(){
-  const state={};
+  const state={},exec={};
   const questions=new Map();
   function updateQuestions(p){
     if(p.type==='function_call'&&p.call_id&&['request_user_input','request_user_input_async'].includes(p.name)){
@@ -122,7 +122,15 @@ function codexLog(){
   function ingest({timestamp,type,payload:p}){
     const at=Date.parse(timestamp)/1000;
     if(!Number.isFinite(at)||!p)return;
+    // A non-interactive `codex exec` run: lets a detached Claude delegation find its end.
+    if(type==='session_meta'){
+      if(p.originator==='codex_exec'&&p.source==='exec'&&typeof p.cwd==='string')exec.run={start:at,cwd:p.cwd};
+      return;
+    }
     if(type==='event_msg'){
+      if(exec.run&&exec.run.end==null&&(p.type==='task_complete'||p.type==='turn_aborted')){
+        Object.assign(exec.run,{end:at,aborted:p.type==='turn_aborted',reply:typeof p.last_agent_message==='string'?p.last_agent_message:''});
+      }
       if(['task_started','task_complete','turn_aborted'].includes(p.type)){
         questions.clear();
         state.needs=null;
@@ -149,7 +157,7 @@ function codexLog(){
     }
     if(kind)Object.assign(state,{kind,changed:at,replied:kind==='CHATTING'&&p.role==='assistant'});
   }
-  return {state,ingest};
+  return {state,exec,ingest};
 }
 
 function desktopAsks(home,cache,seen,now){
@@ -398,7 +406,7 @@ export function quotaSnapshot(home=homedir(),now=Date.now(),access={}){
 export function activityReader(home=homedir(),{desktop=false}={}){
   const cache=new Map(),beginPoll=cachedEntries();
   return function activity(now=Date.now(),list=beginPoll()){
-    const seen=new Set(),codex=[],gemini=[];
+    const seen=new Set(),codex=[],gemini=[],execs=[];
     function read(path,stat,create,filter){
       seen.add(path);
       return updateLog(cache,path,stat,create,filter).state;
@@ -412,7 +420,10 @@ export function activityReader(home=homedir(),{desktop=false}={}){
           const stat=statSync(path);
           if(now-stat.mtimeMs>3600000)continue;
           if(agent==='x'){
-            const state=read(path,stat,codexLog,/"type"\s*:\s*"(?:task_started|task_complete|turn_aborted|user_message|message|function_call|function_call_output|custom_tool_call|web_search_call)"/);
+            seen.add(path);
+            const log=updateLog(cache,path,stat,codexLog,/"type"\s*:\s*"(?:session_meta|task_started|task_complete|turn_aborted|user_message|message|function_call|function_call_output|custom_tool_call|web_search_call)"/);
+            const state=log.state;
+            if(log.exec.run)execs.push(log.exec.run);
             if(state.at!=null){
               const thread=desktop&&state.needs?file.name.match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1]:undefined;
               codex.push({...state,thread});
@@ -431,6 +442,9 @@ export function activityReader(home=homedir(),{desktop=false}={}){
     const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),waits:new Map(),local:new Map()};
     const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions,list);
     for(const file of cache.keys())if(!seen.has(file))cache.delete(file);
-    return {c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
+    const result={c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
+    // Kept out of JSON: the delegation reader uses it to close detached Codex runs.
+    Object.defineProperty(result,'execs',{value:execs});
+    return result;
   };
 }

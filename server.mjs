@@ -2,7 +2,7 @@ import { activityReader, cachedEntries, quotaSnapshot, updateLog } from "./activ
 import { createServer } from 'node:http';
 import { statSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const hour=3600_000;
 const clean=text=>String(text||'').trim()
@@ -12,18 +12,23 @@ const clean=text=>String(text||'').trim()
   .slice(0,12000);
 
 // Tokenize literal arguments only. Never run shell code or follow paths found in a log.
-const words=/"(?:\\[\s\S]|[^"\\])*"|'[^']*'|&&|\|\||[;&|()\n]|[^\s"';&|()]+/g;
-function commands(command,depth=0){
+const words=/"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\d*[<>]&\d+|&&|\|\||[;&|()\n]|[^\s"';&|()]+/g;
+function commands(command,depth=0,cwd=null){
   const calls=[];
   const inputs=new Map(),vars=new Map();
   const text=command.replace(/\\\n/g,' ').replace(/([^\n]*?)<<-?\s*['"]?(\w+)['"]?[^\n]*\n([\s\S]*?)^\2[ \t]*$/gm,
     (_,prefix,tag,body)=>{
-      const dest=prefix.match(/\bcat\s*>\s*([^\s;]+)/)?.[1];
-      if(dest)inputs.set(dest,body);
+      const [,append,dest]=prefix.match(/\bcat\s*(>>?)\s*([^\s;]+)/)||[];
+      if(dest)inputs.set(dest,(append==='>>'&&inputs.get(dest)||'')+body);
       return prefix+'\n';
     });
   let args=[];
-  function inspect(){
+  // sep is the token that ended this simple command; a lone '&' runs it detached.
+  function inspect(sep){
+    if(args[0]==='cd'&&args.length===2&&!/[$`~]/.test(args[1])){
+      cwd=args[1].startsWith('/')?resolve(args[1]):cwd&&resolve(cwd,args[1]);
+      return;
+    }
     while(args.length && (/^\w+=/.test(args[0])||['env','command','nohup','time','then','do','{'].includes(args[0]))){
       const assignment=args.shift().match(/^(\w+)=([\s\S]+)/);
       if(assignment)vars.set('$'+assignment[1],assignment[2]);
@@ -31,7 +36,7 @@ function commands(command,depth=0){
     if(args[0]==='timeout'||args[0]==='gtimeout')args.splice(0,2);
     const bin=args[0]?.split('/').pop();
     if(!depth&&['bash','sh','zsh'].includes(bin)&&/^-[a-z]*c$/.test(args[1])) {
-      calls.push(...commands(args[2]||'',1));return;
+      calls.push(...commands(args[2]||'',1,cwd));return;
     }
     const gem=bin==='agy'&&args.some(v=>/^(?:-p|--print|--prompt)(=|$)/.test(v));
     if(!gem&&!(bin==='codex'&&['exec','review'].includes(args[1])))return;
@@ -52,11 +57,18 @@ function commands(command,depth=0){
     if(/^\$\(cat [^()]+\)$/.test(prompt))prompt=inputs.get(prompt.slice(6,-1).trim());
     else if(/^\$\w+$/.test(prompt)&&!/key|token|pass|secret/i.test(prompt))prompt=vars.get(prompt);
     if(!prompt||/^(?:-|\$|[<>])/.test(prompt))prompt='요청 본문 미확인';
-    calls.push({target:gem?'g':'x',op,prompt:clean(prompt)});
+    const call={target:gem?'g':'x',op,prompt:clean(prompt)};
+    if(!gem&&sep==='&'){
+      call.detached=true;
+      const i=args.findIndex(a=>a==='-C'||a==='--cd');
+      const dir=i>0?args[i+1]:cwd;
+      call.dir=dir&&!/[$`~]/.test(dir)?(dir.startsWith('/')?resolve(dir):cwd&&resolve(cwd,dir)):null;
+    }
+    calls.push(call);
   }
   for(const m of (text+'\n').matchAll(words)){
     const token=m[0];
-    if(/^[;&|()\n]+$/.test(token)){inspect();args=[];continue}
+    if(/^(?:[;&|()\n]|&&|\|\|)$/.test(token)){inspect(token);args=[];continue}
     const quoted=/^['"]/.test(token);
     const value=quoted?token.slice(1,-1):token;
     if(quoted&&args.at(-1)?.endsWith('='))args[args.length-1]+=value;
@@ -78,7 +90,7 @@ export function transcript(){
       if(b?.type!=='tool_use'||b.name!=='Bash'||!b.id||tools.has(b.id))continue;
       const cmd=b.input?.command;
       if(typeof cmd!=='string'||!/(?:codex|agy)\b/.test(cmd))continue;
-      const batch=commands(cmd);
+      const batch=commands(cmd,0,typeof record.cwd==='string'?record.cwd:null);
       if(!batch.length)continue;
       const indirect=batch.length>1||/(?:^|\s)(?:1?>{1,2}(?!&)|&(?:\s*\)|\s*$))|\b(?:bash|sh|zsh)\s+-[a-z]*c\b/m.test(cmd);
       for(const call of batch){call.time=time;calls.push(call)}
@@ -95,7 +107,7 @@ export function transcript(){
       const raw=typeof r?.stdout==='string'?r.stdout:b.content;
       const body=typeof raw==='string'&&(!group.indirect||group.excerpt)?clean(raw):'';
       for(const call of group.batch){
-        if(call.end)continue;
+        if(call.end||call.detached)continue;
         call.end=time;
         call.mode=problem&&!group.indirect?'error':body&&!group.excerpt?'done':'unknown';
         call.body=body&&group.excerpt?'기록된 출력 일부 · 전체 응답 미확인\n'+body:body||'응답 본문 미확인';
@@ -111,7 +123,7 @@ export function transcript(){
       const status=part.match(/<status>([^<]+)</)?.[1];
       if(!['completed','failed','killed','stopped'].includes(status))continue;
       for(const call of group.batch){
-        if(call.end)continue;
+        if(call.end||call.detached)continue;
         call.end=time;
         call.mode=status==='completed'||group.indirect?'unknown':'error';
         call.body=(status==='completed'?'백그라운드 종료 알림':'백그라운드 중단 알림')+' · 응답 본문 미확인';
@@ -121,9 +133,20 @@ export function transcript(){
   return {ingest,calls};
 }
 
+// A detached `codex exec` is the first unclaimed exec run in the same folder that starts within a minute.
+const runKey=r=>r.cwd+'@'+r.start;
+function pairRun(call,execs,claimed){
+  const at=call.time/1000;
+  const run=execs
+    .filter(r=>!claimed.has(runKey(r))&&r.start>=at-2&&r.start<=at+60&&(!call.dir||r.cwd===call.dir))
+    .sort((a,b)=>a.start-b.start)[0];
+  if(run)claimed.add(runKey(run));
+  return run;
+}
+
 export function reader(root=join(homedir(),'.claude','projects')){
-  const files=new Map(),beginPoll=cachedEntries();
-  return function snapshot(now=Date.now(),list=beginPoll()){
+  const files=new Map(),beginPoll=cachedEntries(),finished=new Set();
+  return function snapshot(now=Date.now(),list=beginPoll(),execs=[]){
     const seen=new Set(), all=[];
     const cutoff=now-72*hour;
     for(const project of list(root)){
@@ -143,10 +166,21 @@ export function reader(root=join(homedir(),'.claude','projects')){
       }
     }
     for(const path of files.keys())if(!seen.has(path))files.delete(path);
-    const events=[];
+    const events=[],claimed=new Set(finished);
     for(const [i,c] of all.sort((a,b)=>a.time-b.time).entries()){
       const key=c.target+(i+1);
-      const stale=!c.end&&now-c.time>hour;
+      let running=false;
+      if(c.detached&&!c.end){
+        const run=pairRun(c,execs,claimed);
+        // Keep the result on the call: the run's log drops out of the Codex scan an hour after it ends.
+        if(run?.end!=null){
+          finished.add(runKey(run));
+          c.end=run.end*1000;
+          c.mode=run.aborted?'error':run.reply?'done':'unknown';
+          c.body=run.aborted?'Codex 작업 중단':clean(run.reply)||'응답 본문 미확인';
+        }else running=!!run;
+      }
+      const stale=!c.end&&!running&&now-c.time>hour;
       events.push([c.time/1000,key,'c',c.target,c.op,c.prompt,stale?'unknown':null]);
       if(c.end)events.push([c.end/1000,key,c.target,'c',c.mode==='done'?'응답':c.mode==='error'?'호출 실패':'응답 미확인',c.body,c.mode]);
     }
@@ -167,7 +201,10 @@ if(import.meta.main&&process.argv.includes('--desktop')){
       refreshAt=now+10000;
     }
     const list=beginPoll();
-    try{message=JSON.stringify([snapshot(Date.now(),list),{...activity(Date.now(),list),quota}])}catch{message=''}
+    try{
+      const act=activity(now,list);
+      message=JSON.stringify([snapshot(now,list,act.execs),{...act,quota}]);
+    }catch{message=''}
     process.stdout.write(message+'\n');
   }
   process.stdin.on('data',chunk=>{
@@ -191,8 +228,9 @@ if(import.meta.main&&process.argv.includes('--desktop')){
       }else if(req.url==='/events'&&req.headers['x-magi']==='local'){
         res.setHeader('Content-Type','application/json; charset=utf-8');
         const list=beginPoll();
-        res.setHeader('X-Magi-Activity',JSON.stringify(activity(Date.now(),list)));
-        res.end(JSON.stringify(snapshot(Date.now(),list)));
+        const now=Date.now(),act=activity(now,list);
+        res.setHeader('X-Magi-Activity',JSON.stringify(act));
+        res.end(JSON.stringify(snapshot(now,list,act.execs)));
       }else res.writeHead(404).end();
     }catch{res.writeHead(503).end()}
   });
