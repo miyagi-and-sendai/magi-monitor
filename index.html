@@ -47,6 +47,11 @@ body #magi-relay{padding:0}
 #magi-relay .unit[data-mode="error"]{--lit:var(--warn)}
 #magi-relay .inset,#magi-relay .face{position:absolute;inset:2px;background:#060504;clip-path:var(--shape);content:""}
 #magi-relay .face{background:var(--lit);inset:0}
+#magi-relay .unit[data-needs] .inset{background:repeating-linear-gradient(-60deg,#b5291c 0 4px,#36120d 4px 7px)}
+#magi-relay .unit[data-needs] .face{inset:4px}
+#magi-relay .marks{position:absolute;top:9%;left:9%;display:flex;gap:4px;pointer-events:none}
+#magi-relay .unit[data-panel="x"] .marks{left:auto;right:9%;flex-direction:row-reverse}
+#magi-relay .marks i{width:9px;height:11px;background:var(--hot);clip-path:polygon(0 0,100% 50%,0 100%)}
 
 #magi-relay .unit:is(:hover,:focus-visible){background:white;filter:brightness(1.18)}
 
@@ -171,8 +176,8 @@ body #magi-relay{padding:0}
 </svg>
 <div class="hub">MAGI</div>
 <button class="unit" data-panel="c"><span class="inset"><span class="face"></span></span><span class="words"><span class="name">CLAUDE·2</span><span class="flag"></span></span></button>
-<button class="unit" data-panel="g"><span class="inset"><span class="face"></span></span><span class="words"><span class="name">GEMINI·3</span><span class="flag"></span></span></button>
-<button class="unit" data-panel="x"><span class="inset"><span class="face"></span></span><span class="words"><span class="name">CODEX·1</span><span class="flag"></span></span></button>
+<button class="unit" data-panel="g"><span class="inset"><span class="face"></span></span><span class="marks"></span><span class="words"><span class="name">GEMINI·3</span><span class="flag"></span></span></button>
+<button class="unit" data-panel="x"><span class="inset"><span class="face"></span></span><span class="marks"></span><span class="words"><span class="name">CODEX·1</span><span class="flag"></span></span></button>
 <button class="route" data-panel="cg" aria-label="Claude와 Gemini 사이의 대화"></button>
 <button class="route" data-panel="cx" aria-label="Claude와 Codex 사이의 대화"></button>
 </div>
@@ -634,6 +639,9 @@ function draw(){
  for(const agent of ['c','g','x']){
   const node=q('.unit[data-panel="'+agent+'"]');
   const calls=[...active.values()].filter(e=>agent==='c'||e[3]===agent);
+  // One mark per delegation still waiting for this model.
+  const marks=node.querySelector('.marks');
+  if(marks&&marks.childElementCount!==Math.min(calls.length,8))marks.replaceChildren(...calls.slice(0,8).map(()=>document.createElement('i')));
   let mode='wait',status='STANDBY';
   if(agent==='c'){
    if((!live||active.size)&&before(time+2)){mode='work';status=from==='c'?'DISPATCH':'RECEIVE'}
