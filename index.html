@@ -54,6 +54,8 @@ body #magi-relay{padding:0}
 #magi-relay .marks{position:absolute;top:9%;left:9%;display:flex;gap:4px;pointer-events:none}
 #magi-relay .unit[data-panel="x"] .marks{left:auto;right:9%;flex-direction:row-reverse}
 #magi-relay .marks i{width:11px;height:10px;background:var(--hot);clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%)}
+#magi-relay .map.blinking .marks i{transition:opacity var(--fade-time)}
+#magi-relay .map.dark .marks i{opacity:var(--dim-stamp)}
 
 #magi-relay .unit:is(:hover,:focus-visible){background:white;filter:brightness(1.18)}
 
@@ -386,7 +388,7 @@ function blink(){
   node.classList.toggle(name,darkPhase(ms,hz));
   if(hz)delay=Math.min(delay,(500-ms*hz%500)/hz);
  }
- toggle(preview?sample:map,'dark',rate,preview||!!q('.unit[data-mode="work"],.input-alert'));
+ toggle(preview?sample:map,'dark',rate,preview||!!q('.unit[data-mode="work"],.input-alert,.marks i'));
  toggle(preview?stampSample:map,preview?'dark':'stamp-dark',stampRate,preview||q('.stamp').dataset.state==='busy');
  if(delay<Infinity)blinkTimer=setTimeout(blink,Math.ceil(delay));
 }
