@@ -47,7 +47,9 @@ body #magi-relay{padding:0}
 #magi-relay .unit[data-mode="error"]{--lit:var(--warn)}
 #magi-relay .inset,#magi-relay .face{position:absolute;inset:2px;background:#060504;clip-path:var(--shape);content:""}
 #magi-relay .face{background:var(--lit);inset:0}
-#magi-relay .unit[data-needs] .inset{background:repeating-linear-gradient(-60deg,#b5291c 0 4px,#36120d 4px 7px)}
+#magi-relay .unit[data-needs] .inset::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(-60deg,#b5291c 0 4px,#36120d 4px 7px)}
+#magi-relay .map.blinking .unit[data-needs] .inset::before{transition:opacity var(--fade-time)}
+#magi-relay .map.dark .unit[data-needs] .inset::before{opacity:var(--dim-stamp)}
 #magi-relay .unit[data-needs] .face{inset:4px}
 #magi-relay .marks{position:absolute;top:9%;left:9%;display:flex;gap:4px;pointer-events:none}
 #magi-relay .unit[data-panel="x"] .marks{left:auto;right:9%;flex-direction:row-reverse}
@@ -98,11 +100,11 @@ body #magi-relay{padding:0}
 #magi-relay .meter-preview{bottom:50%;transform:translateY(50%)}
 #magi-relay .input-alert{position:absolute;left:50%;transform:translateX(-50%);bottom:20px;width:88px;height:19px;display:grid;place-items:center;pointer-events:none;overflow:hidden;background:repeating-linear-gradient(-60deg,#b5291c 0 4px,#36120d 4px 7px);border:1px solid #ff6249;color:#fff1d1;font:900 12px/17px var(--mincho);letter-spacing:.12em}
 #magi-relay .input-alert b{padding:0 3px 0 5px;background:#901d13}
-#magi-relay .unit[data-panel="c"] .input-alert{bottom:8px;width:82px}
+#magi-relay .unit[data-panel="c"] .input-alert{bottom:12px;width:82px}
 #magi-relay button.input-alert{pointer-events:auto;left:76%;bottom:calc(8 * var(--row) + 20px);cursor:pointer}
-#magi-relay button.input-alert[data-agent="c"]{left:50%;bottom:calc(184 * var(--row) + 8px);width:82px}
+#magi-relay button.input-alert[data-agent="c"]{left:50%;bottom:calc(184 * var(--row) + 12px);width:82px}
 #magi-relay button.input-alert:is(:hover,:focus-visible){outline:1px solid #ffdec1;outline-offset:1px;filter:brightness(1.22)}
-#magi-relay .unit[data-panel="c"][data-needs] .words{transform:translateY(-3px)}
+#magi-relay .unit[data-panel="c"][data-needs] .words{transform:translateY(-6px)}
 #magi-relay .map.blinking .input-alert{transition:opacity var(--fade-time)}
 #magi-relay .map.dark .input-alert{opacity:var(--dim-stamp)}
 #magi-relay .session[data-needs] span{color:#ff8265;font-weight:bold}
