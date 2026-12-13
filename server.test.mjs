@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { transcript, reader } from './server.mjs';
-import { activityReader, quotaSnapshot } from './activity.mjs';
+import { activityReader, cachedEntries, quotaSnapshot } from './activity.mjs';
 
 const timestamp=new Date().toISOString();
 const use=(id,command)=>({timestamp,type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id,input:{command}}]}});
@@ -62,6 +62,37 @@ test('read new UTF-8 lines once, expire unfinished calls, handle truncated logs'
   assert.equal(read()[1][5],'ok');
   writeFileSync(path,'');
   assert.deepEqual(read(),[]);
+});
+
+test('Claude readers share listings and see session additions and removals on the next poll',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-list-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const root=join(home,'.claude/projects'),dir=join(root,'project'),sessions=join(home,'.claude/sessions');
+  for(const path of [dir,sessions])mkdirSync(path,{recursive:true});
+  writeFileSync(join(sessions,process.pid+'.json'),JSON.stringify({
+    pid:process.pid,kind:'interactive',status:'busy',sessionId:'new',statusUpdatedAt:Date.parse(timestamp)
+  }));
+  const snapshot=reader(root),activity=activityReader(home),beginPoll=cachedEntries();
+  const {readdirSync}=fs,listings=[];
+  t.mock.method(fs,'readdirSync',(path,options)=>{
+    if(path===root||path===dir)listings.push(path);
+    return readdirSync(path,options);
+  });
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports()});
+  syncBuiltinESMExports();
+  function poll(){
+    const list=beginPoll(),now=Date.now();
+    return [snapshot(now,list).map(e=>e[5]),activity(now,list).c.tasks[0].kind];
+  }
+  assert.deepEqual(poll(),[[],'WORKING']);
+  assert.deepEqual(poll(),[[],'WORKING']);
+  assert.deepEqual(listings,[root,dir]);
+  const path=join(dir,'new.jsonl');
+  writeFileSync(path,JSON.stringify(use('x','codex exec "new"'))+'\n');
+  assert.deepEqual(poll(),[['new'],'DELEGATING']);
+  rmSync(path);
+  assert.deepEqual(poll(),[[],'WORKING']);
+  assert.deepEqual(listings,[root,dir,dir,dir]);
 });
 
 test('skip bad blocks and records without losing later lines in the same buffer',t=>{
@@ -205,6 +236,42 @@ test('standalone sessions change without delegation or prompt collection',t=>{
   appendFileSync(codex,event('task_started')+event('turn_aborted'));
   assert.equal(read().x.busy,0);
   assert.equal(read(Date.now()+3601000).x,null);
+});
+
+test('Gemini reads only appended bytes and uses birth time until shutdown, then modification time',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-gemini-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const dir=join(home,'.gemini/antigravity-cli/log'),read=activityReader(home);
+  mkdirSync(dir,{recursive:true});
+  const path=join(dir,'cli-test.log');
+  const start='Starting language server process with pid '+process.pid+'\n'+
+    'Print mode: starting model="gemini-test"\nSending user message to conversation';
+  const {readSync}=fs,offsets=[];
+  t.mock.method(fs,'readSync',(...args)=>{
+    offsets.push(args[4]);
+    return readSync(...args);
+  });
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports()});
+  syncBuiltinESMExports();
+  appendFileSync(path,start+'\n');
+  const active=at=>({busy:1,at,tasks:[{kind:'WORKING',at,changed:at,needs:undefined,thread:undefined}]});
+  const {birthtimeMs,size}=fs.statSync(path);
+  assert.deepEqual(read().g,active(birthtimeMs/1000));
+  appendFileSync(path,'Language server shutting down');
+  fs.utimesSync(path,new Date(),new Date(birthtimeMs+2000));
+  const ended={busy:0,at:fs.statSync(path).mtimeMs/1000,tasks:[],replied:false};
+  assert.deepEqual(read().g,ended);
+  assert.deepEqual(read().g,ended);
+  assert.deepEqual(offsets,[0,size]);
+  writeFileSync(path,'');
+  assert.equal(read().g,null);
+  const ongoing=join(dir,'cli-ongoing.log');
+  writeFileSync(ongoing,start);
+  const at=fs.statSync(ongoing).birthtimeMs/1000;
+  assert.deepEqual(read().g,active(at));
+  appendFileSync(ongoing,' private\n');
+  fs.utimesSync(ongoing,new Date(),new Date(birthtimeMs+4000));
+  assert.deepEqual(read().g,active(at));
 });
 
 test('Codex chat, tool activity and concurrent turns expose only status and times',t=>{

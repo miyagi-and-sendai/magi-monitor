@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
-export function updateLog(files,path,stat,create,filter){
+export function updateLog(files,path,stat,create,filter,parse=JSON.parse){
   let f=files.get(path);
   if(!f||stat.ino!==f.ino||stat.size<f.offset||(stat.size===f.offset&&stat.mtimeMs!==f.mtime)){
     f={...create(),offset:0,ino:stat.ino,partial:'',decoder:new StringDecoder()};
@@ -21,7 +21,7 @@ export function updateLog(files,path,stat,create,filter){
       f.partial=lines.pop();
       for(const line of lines){
         if(!filter.test(line))continue;
-        try{f.ingest(JSON.parse(line))}catch{continue}
+        try{f.ingest(parse(line))}catch{continue}
       }
     }
     f.mtime=stat.mtimeMs;
@@ -36,6 +36,24 @@ function running(pid){
 
 export function entries(root){
   try{return readdirSync(root,{withFileTypes:true})}catch{return []}
+}
+
+export function cachedEntries(){
+  let cache=new Map();
+  return function beginPoll(){
+    const previous=cache,current=new Map();
+    cache=current;
+    return dir=>{
+      if(current.has(dir))return current.get(dir).files;
+      try{
+        const {mtimeMs}=statSync(dir);
+        let item=previous.get(dir);
+        if(item?.mtimeMs!==mtimeMs)item={mtimeMs,files:readdirSync(dir,{withFileTypes:true})};
+        current.set(dir,item);
+        return item.files;
+      }catch{return []}
+    };
+  };
 }
 
 function commandKind(command){
@@ -226,7 +244,7 @@ function unanswered(threads,at){
 }
 
 // local maps a CLI log to its Claude app session, so an alert can open that chat.
-function claudeActivity(root,read,now,{asks,local}){
+function claudeActivity(root,read,now,{asks,local},list){
   const states=[],recent=new Map(),dir=join(root,'sessions');
   for(const file of entries(dir)){
     if(!file.isFile()||!/^\d+\.json$/.test(file.name))continue;
@@ -247,10 +265,10 @@ function claudeActivity(root,read,now,{asks,local}){
   }
   if(recent.size||asks.size){
     const projects=join(root,'projects');
-    for(const project of entries(projects)){
+    for(const project of list(projects)){
       if(!project.isDirectory())continue;
       const folder=join(projects,project.name);
-      for(const file of entries(folder)){
+      for(const file of list(folder)){
         const session=recent.get(file.name);
         const ask=asks.get(file.name);
         if((!session&&!ask)||!file.isFile())continue;
@@ -269,10 +287,23 @@ function claudeActivity(root,read,now,{asks,local}){
   return states;
 }
 
-function geminiState(text,stat){
-  if(!/Print mode: starting .*model="gemini-/i.test(text)||!text.includes('Sending user message to conversation'))return null;
-  const pid=Number(text.match(/Starting language server process with pid (\d+)/)?.[1]);
-  const ended=/CLI store manager shutting down|Language server shutting down/.test(text);
+function geminiLog(){
+  const state={};
+  function ingest(line,target=state){
+    target.print||=/Print mode: starting .*model="gemini-/i.test(line);
+    target.sent||=line.includes('Sending user message to conversation');
+    target.pid??=line.match(/Starting language server process with pid (\d+)/)?.[1];
+    target.ended||=/CLI store manager shutting down|Language server shutting down/.test(line);
+  }
+  return {state,ingest};
+}
+
+function geminiState(log,stat){
+  // Include an unterminated line without committing a potentially partial PID.
+  const state={...log.state};
+  if(log.partial)log.ingest(log.partial,state);
+  if(!state.print||!state.sent)return null;
+  const pid=Number(state.pid),ended=state.ended;
   return {pid,busy:!ended,at:(ended?stat.mtimeMs:stat.birthtimeMs)/1000,kind:'WORKING'};
 }
 
@@ -358,15 +389,15 @@ export function quotaSnapshot(home=homedir(),now=Date.now(),access={}){
 }
 
 export function activityReader(home=homedir(),{desktop=false}={}){
-  const cache=new Map();
-  return function activity(now=Date.now()){
+  const cache=new Map(),beginPoll=cachedEntries();
+  return function activity(now=Date.now(),list=beginPoll()){
     const seen=new Set(),codex=[],gemini=[];
     function read(path,stat,create,filter){
       seen.add(path);
       return updateLog(cache,path,stat,create,filter).state;
     }
     function scan(dir,agent,depth=0){
-      for(const file of entries(dir)){
+      for(const file of list(dir)){
         const path=join(dir,file.name);
         if(depth&&file.isDirectory()&&/^\d+$/.test(file.name)){scan(path,agent,depth-1);continue}
         if(!file.isFile()||!(agent==='x'?/^rollout-.*\.jsonl$/:/^cli-.*\.log$/).test(file.name))continue;
@@ -381,12 +412,8 @@ export function activityReader(home=homedir(),{desktop=false}={}){
             }
           }else{
             seen.add(path);
-            let item=cache.get(path);
-            if(!item||item.size!==stat.size||item.mtime!==stat.mtimeMs){
-              item={size:stat.size,mtime:stat.mtimeMs,state:geminiState(readFileSync(path,'utf8'),stat)};
-              cache.set(path,item);
-            }
-            const state=item.state;
+            const log=updateLog(cache,path,stat,geminiLog,/Print mode:|Sending user message|Starting language server|shutting down/i,String);
+            const state=geminiState(log,stat);
             if(state&&(!state.busy||running(state.pid)))gemini.push(state);
           }
         }catch{continue}
@@ -395,7 +422,7 @@ export function activityReader(home=homedir(),{desktop=false}={}){
     scan(join(home,'.codex','sessions'),'x',3);
     scan(join(home,'.gemini','antigravity-cli','log'),'g');
     const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),local:new Map()};
-    const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions);
+    const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions,list);
     for(const file of cache.keys())if(!seen.has(file))cache.delete(file);
     return {c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
   };

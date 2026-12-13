@@ -1,4 +1,4 @@
-import { activityReader, entries, quotaSnapshot, updateLog } from "./activity.mjs";
+import { activityReader, cachedEntries, quotaSnapshot, updateLog } from "./activity.mjs";
 import { createServer } from 'node:http';
 import { statSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -122,14 +122,14 @@ export function transcript(){
 }
 
 export function reader(root=join(homedir(),'.claude','projects')){
-  const files=new Map();
-  return function snapshot(now=Date.now()){
+  const files=new Map(),beginPoll=cachedEntries();
+  return function snapshot(now=Date.now(),list=beginPoll()){
     const seen=new Set(), all=[];
     const cutoff=now-72*hour;
-    for(const project of entries(root)){
+    for(const project of list(root)){
       if(!project.isDirectory())continue;
       const dir=join(root,project.name);
-      for(const file of entries(dir)){
+      for(const file of list(dir)){
         if(!file.isFile()||!file.name.endsWith('.jsonl'))continue;
         const path=join(dir,file.name);
         let log;
@@ -157,7 +157,7 @@ export function reader(root=join(homedir(),'.claude','projects')){
 
 if(import.meta.main&&process.argv.includes('--desktop')){
   const home=homedir(),snapshot=reader(),activity=activityReader(home,{desktop:true});
-  const widgetAccess={};
+  const widgetAccess={},beginPoll=cachedEntries();
   let quota={},refreshAt=0;
   function respond(){
     let message;
@@ -166,7 +166,8 @@ if(import.meta.main&&process.argv.includes('--desktop')){
       try{quota=quotaSnapshot(home,now,widgetAccess)}catch{quota={}}
       refreshAt=now+10000;
     }
-    try{message=JSON.stringify([snapshot(),{...activity(),quota}])}catch{message=''}
+    const list=beginPoll();
+    try{message=JSON.stringify([snapshot(Date.now(),list),{...activity(Date.now(),list),quota}])}catch{message=''}
     process.stdout.write(message+'\n');
   }
   process.stdin.on('data',chunk=>{
@@ -174,7 +175,7 @@ if(import.meta.main&&process.argv.includes('--desktop')){
   });
 }else if(import.meta.main){
   const address='127.0.0.1',port=Number(process.env.PORT||4371);
-  const snapshot=reader(),activity=activityReader();
+  const snapshot=reader(),activity=activityReader(),beginPoll=cachedEntries();
   const server=createServer((req,res)=>{
     res.setHeader('Cache-Control','no-store');
     res.setHeader('X-Frame-Options','DENY');
@@ -189,8 +190,9 @@ if(import.meta.main&&process.argv.includes('--desktop')){
         res.end(readFileSync(new URL('index.html',import.meta.url)));
       }else if(req.url==='/events'&&req.headers['x-magi']==='local'){
         res.setHeader('Content-Type','application/json; charset=utf-8');
-        res.setHeader('X-Magi-Activity',JSON.stringify(activity()));
-        res.end(JSON.stringify(snapshot()));
+        const list=beginPoll();
+        res.setHeader('X-Magi-Activity',JSON.stringify(activity(Date.now(),list)));
+        res.end(JSON.stringify(snapshot(Date.now(),list)));
       }else res.writeHead(404).end();
     }catch{res.writeHead(503).end()}
   });
