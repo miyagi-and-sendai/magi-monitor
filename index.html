@@ -317,23 +317,37 @@ function transfer([,,from,to,,,mode]){
  const prior=flights.findLast(f=>f.key===key);
  const duration=live?560:1300;
  const startTime=live?Math.max(playTime(),prior?.endTime??0):sim;
- flights.push({key,marker,start,dx,dy,startTime,duration,endTime:startTime+duration});
+ flights.push({key,returning,marker,start,dx,dy,startTime,duration,endTime:startTime+duration});
 }
 function moveTransfers(){
  if(!flights.length)return;
  const {a:sx,d:sy}=transfers.getCTM();
  if(!sx||!sy)return;
  const ms=live?playTime():sim;
+ let landed=false;
  for(let i=flights.length-1;i>=0;i--){
   const f=flights[i];
   if(ms>=f.endTime||reduce.matches||!settings.effect){
-   f.marker.remove();flights.splice(i,1);continue;
+   f.marker.remove();flights.splice(i,1);landed=true;continue;
   }
   if(ms<f.startTime)continue;
   const t=(ms-f.startTime)/f.duration;
   f.marker.style.display='';
   const angle=Math.atan2(f.dy*sy,f.dx*sx)*180/Math.PI;
   f.marker.setAttribute('transform',`translate(${f.start.x+t*f.dx} ${f.start.y+t*f.dy}) scale(${1/sx} ${1/sy}) rotate(${angle})`);
+ }
+ if(landed)showMarks();
+}
+// One hexagon per delegation that has reached its model: requests still in flight are not counted yet.
+let markCalls=new Map();
+function showMarks(active=markCalls){
+ markCalls=active;
+ for(const agent of ['g','x']){
+  const marks=q('.unit[data-panel="'+agent+'"] .marks');
+  const calls=[...active.values()].filter(e=>e[3]===agent).length;
+  const flying=flights.filter(f=>f.key===agent&&!f.returning).length;
+  const count=Math.min(8,Math.max(0,calls-flying));
+  if(marks.childElementCount!==count)marks.replaceChildren(...Array.from({length:count},()=>document.createElement('i')));
  }
 }
 const reduce=matchMedia('(prefers-reduced-motion: reduce)');
@@ -638,12 +652,10 @@ function draw(){
  }
  const issues=Object.values(results).map(resultPhase);
  const issue=['error','timeout','review','unknown'].find(kind=>issues.includes(kind));
+ showMarks(active);
  for(const agent of ['c','g','x']){
   const node=q('.unit[data-panel="'+agent+'"]');
   const calls=[...active.values()].filter(e=>agent==='c'||e[3]===agent);
-  // One mark per delegation still waiting for this model.
-  const marks=node.querySelector('.marks');
-  if(marks&&marks.childElementCount!==Math.min(calls.length,8))marks.replaceChildren(...calls.slice(0,8).map(()=>document.createElement('i')));
   let mode='wait',status='STANDBY';
   if(agent==='c'){
    if((!live||active.size)&&before(time+2)){mode='work';status=from==='c'?'DISPATCH':'RECEIVE'}
