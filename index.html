@@ -158,7 +158,7 @@ body #magi-relay{padding:0}
 <svg class="signal" viewBox="-13 -6.5 26 13" role="img" aria-label="→"><title>→</title><path fill-opacity=".52" d="M-12-5h4l4 5-4 5h-4l4-5Z"/><path fill-opacity=".8" d="M-5-5h4l4 5-4 5h-4l4-5Z"/><path d="M1-6 13 0 1 6 5 0Z"/></svg>
 </template>
 <div class="map">
-<div class="block l"><div class="title" lang="ja">案件</div><div class="stats"><span>FILE :</span><b class="ref"></b><span id="mode-label">MODE :</span><b id="mode">DEMO</b><span>TIME :</span><b class="timer"></b><span>JOBS :</span><b class="count"></b></div></div>
+<div class="block l"><div class="title" lang="ja">案件</div><div class="stats"><span>FILE :</span><b class="ref"></b><span>TIME :</span><b class="timer"></b><span id="mode-label">MODE :</span><b id="mode">DEMO</b><span>JOBS :</span><b class="count"></b></div></div>
 <div class="block r"><div class="title" lang="ja">審議</div><div class="stamp" lang="ja"></div></div>
 <svg class="bus" viewBox="0 0 400 314" preserveAspectRatio="none" aria-hidden="true" fill="none">
 <g stroke="var(--hot)">
@@ -229,7 +229,7 @@ const served=location.protocol==='http:';
 const desktop=window.magiDesktop===true;
 const live=desktop||served&&location.pathname==='/';
 const clock=n=>live?new Date(n*1000).toTimeString().slice(0,8):'00:'+String(n).padStart(2,'0');
-let connected=false,revision='',activity={};
+let connected=false,revision='',activity={},lastPayload;
 if(desktop){
  document.title='MAGI';
  const deck=q('.deck');
@@ -309,14 +309,14 @@ function transfer([,,from,to,,,mode]){
  transfers.append(marker);
  const prior=flights.findLast(f=>f.key===key);
  const duration=live?560:1300;
- const startTime=live?Math.max(elapsed,prior?.endTime??0):sim;
+ const startTime=live?Math.max(playTime(),prior?.endTime??0):sim;
  flights.push({key,marker,start,dx,dy,startTime,duration,endTime:startTime+duration});
 }
 function moveTransfers(){
  if(!flights.length)return;
  const {a:sx,d:sy}=transfers.getCTM();
  if(!sx||!sy)return;
- const ms=live?elapsed:sim;
+ const ms=live?playTime():sim;
  for(let i=flights.length-1;i>=0;i--){
   const f=flights[i];
   if(ms>=f.endTime||reduce.matches||!settings.effect){
@@ -340,6 +340,10 @@ const quotaBars=q('#quota-bars'),meterContrast=q('#meter-contrast');
 let saved;
 try{saved=desktop?window.magiPrefs:JSON.parse(localStorage.getItem('magi.blink'))}catch{}
 let flashEnabled=saved?.enabled!==false, elapsed=0;
+let blinkTimer,drawTimer,liveStart;
+function playTime(){
+ return liveStart==null?elapsed:elapsed+(performance.now()-liveStart);
+}
 details.checked=saved?.details!==false;
 quotaBars.checked=saved?.quotaBars!==false;
 if(Number.isFinite(saved?.meterContrast))meterContrast.value=saved.meterContrast;
@@ -347,8 +351,23 @@ footerFX.checked=saved?.footerFX!==false;
 if(Number.isFinite(saved?.hz))rate.value=saved.hz;
 if(Number.isFinite(saved?.stampHz))stampRate.value=saved.stampHz;
 if(Number.isFinite(saved?.strength))strength.value=saved.strength;
-function darkPhase(ms,slider){
- return enabled.checked&&strength.valueAsNumber>0&&(ms*slider.valueAsNumber)%1000>=500;
+function blinkRate(slider){
+ return enabled.checked&&strength.valueAsNumber>0?slider.valueAsNumber:0;
+}
+const darkPhase=(ms,hz)=>ms*hz%1000>=500;
+function blink(){
+ clearTimeout(blinkTimer);
+ const preview=panel==='prefs';
+ const ms=preview?performance.now():playTime();
+ let delay=Infinity;
+ function toggle(node,name,slider,visible){
+  const hz=visible?blinkRate(slider):0;
+  node.classList.toggle(name,darkPhase(ms,hz));
+  if(hz)delay=Math.min(delay,(500-ms*hz%500)/hz);
+ }
+ toggle(preview?sample:map,'dark',rate,preview||!!q('.unit[data-mode="work"],.input-alert'));
+ toggle(preview?stampSample:map,preview?'dark':'stamp-dark',stampRate,preview||q('.stamp').dataset.state==='busy');
+ if(delay<Infinity)blinkTimer=setTimeout(blink,Math.ceil(delay));
 }
 function syncSettings(){
  const opacity=meterContrast.valueAsNumber/100;
@@ -380,6 +399,7 @@ function syncSettings(){
 }
 function saveSettings(){
  syncSettings();
+ if(panel==='prefs'&&!document.hidden)blink();
  const value={enabled:flashEnabled,hz:rate.valueAsNumber,stampHz:stampRate.valueAsNumber,strength:strength.valueAsNumber,details:details.checked,footerFX:footerFX.checked,quotaBars:quotaBars.checked,meterContrast:meterContrast.valueAsNumber};
  try{
   if(desktop)window.webkit.messageHandlers.blink.postMessage(value);
@@ -394,7 +414,12 @@ q('.reset').onclick=()=>{
  for(const slider of [rate,stampRate,strength,meterContrast])slider.value=slider.defaultValue;
  saveSettings();
 };
-reduce.addEventListener('change',()=>{syncSettings();paint()});
+reduce.addEventListener('change',()=>{
+ syncSettings();
+ if(reduce.matches)clearTransfers();
+ if(panel==='prefs'&&!document.hidden)blink();
+ else if(!panel)paint();
+});
 const taskLabels={CHATTING:'대화 중',READING:'파일 읽기',CODING:'코드 수정',EXECUTING:'도구 실행',SEARCHING:'검색 중',DELEGATING:'작업 위임',WAITING:'응답 대기',WORKING:'작업 중'};
 function quotaLabel({minutes,left}){
  const pct=left>0&&left<.1?'<0.1':left<100&&left>99.9?'>99.9':Number(left.toFixed(1));
@@ -451,14 +476,17 @@ function showSessions(key){
  }
 }
 let nextChange=Infinity;
+// Wake when a time-dependent condition changes, even if the payload stays the same.
+function before(at){
+ if(now<at)nextChange=Math.min(nextChange,at);
+ return now<at;
+}
 function resultPhase(event){
  const [time,,from,,,,mode]=event;
  if(!live||from==='c'||!['done','unknown'].includes(mode))return mode||'done';
- if(now>=time+5)return 'idle';
- if(mode==='unknown'){nextChange=Math.min(nextChange,time+5);return 'unknown'}
- if(now<time+2){nextChange=Math.min(nextChange,time+2);return 'done'}
- nextChange=Math.min(nextChange,time+5);
- return 'standby';
+ if(!before(time+5))return 'idle';
+ if(mode==='unknown')return mode;
+ return before(time+2)?'done':'standby';
 }
 function showActivity(active=new Map()){
  if(!live||!connected)return;
@@ -481,19 +509,19 @@ function showActivity(active=new Map()){
    node.querySelector('.flag').textContent=(task?.kind||'WORKING')+(total>1?' ×'+total:'');
   }else{
    const recent=events.findLast(e=>key==='c'||e[2]===key||e[3]===key);
-   if((key==='c'&&active.size)||(recent&&(recent[0]>=session.at||now-recent[0]<5||recent[2]==='c'&&recent[6]==='unknown')))continue;
-   const replied=details.checked&&session.replied&&now-session.at<4;
+   if((key==='c'&&active.size)||(recent&&(recent[0]>=session.at||recent[2]==='c'&&recent[6]==='unknown'||before(recent[0]+5))))continue;
+   const replied=details.checked&&session.replied&&before(session.at+4);
    node.dataset.mode=replied?'wait':'idle';
    node.querySelector('.flag').textContent=replied?'REPLIED':'IDLE';
   }
  }
  q('.count').textContent=String(count).padStart(2,'0');
- if(active.size||now-last<2)return;
+ if(active.size||before(last+2))return;
  const busy=workers.length>0;
  const latest=k=>activity[k].tasks?.[0]?.changed??activity[k].at;
  const primary=(busy?workers:agents).sort((a,b)=>latest(b)-latest(a))[0];
  const at=activity[primary].at;
- if(!busy&&(last>=at||now-last<5))return;
+ if(!busy&&(last>=at||before(last+5)))return;
  const stamp=q('.stamp');
  stamp.dataset.state=busy?'busy':'idle';
  stamp.textContent=busy?'作業中':'待機';
@@ -501,7 +529,8 @@ function showActivity(active=new Map()){
  q('.ref').textContent={c:'C·02',g:'G·03',x:'X·01'}[primary];
  const seconds=Math.max(0,Math.floor(now-at));
  const duration=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
- const idle=details.checked&&activity[primary].replied&&now-at<4?'REPLIED':'IDLE';
+ if(busy)before(at+seconds+1);
+ const idle=!busy&&details.checked&&activity[primary].replied&&before(at+4)?'REPLIED':'IDLE';
  q('.last').textContent=busy?workers.map(k=>names[k]).join('／')+' 〔'+duration+'〕':names[primary]+' 〔'+idle+'〕';
 }
 function routeParts(sender,recipient,reply=false){
@@ -521,8 +550,7 @@ function showRoute(active,latest,phase){
   line.textContent='MAGI 〔'+phase.toUpperCase()+'〕';
   return;
  }
- const waiting=targets.size&&from!=='c'&&now-time>=2;
- if(targets.size&&from!=='c'&&!waiting)nextChange=Math.min(nextChange,time+2);
+ const waiting=targets.size&&from!=='c'&&!before(time+2);
  const route=waiting?routeParts(names.c,names[targets.values().next().value]):routeParts(names[from],names[to],to==='c'&&mode!=='unknown');
  const action=waiting?'WAIT':from==='c'?'REQUEST':({error:'FAILED',unknown:'UNKNOWN',review:'CHECK',timeout:'TIMEOUT'}[mode]||'REPLY');
  const tail=document.createElement('span');
@@ -545,13 +573,13 @@ function showInputAlerts(){
   alert.dataset.agent=agent;
   const reason=needs==='APPROVAL'?'사용자 승인 필요':'사용자 답변 필요';
   if(clickable){
-   alert.title=agent==='x'?'ChatGPT에서 Codex 요청 열기':'Claude 앱 열기';
+   alert.title=agent==='x'?'ChatGPT에서 Codex 요청 열기':'Claude에서 해당 채팅 열기';
    alert.setAttribute('aria-label',reason+' · '+alert.title);
    alert.onclick=()=>{
     const request=activity[agent]?.tasks?.find(task=>task.needs);
     if(!connected||!request)return;
     const target={agent};
-    if(agent==='x'&&request.thread)target.thread=request.thread;
+    if(request.thread)target.thread=request.thread;
     window.webkit.messageHandlers.openRequest.postMessage(target);
    };
    node.after(alert);
@@ -573,6 +601,7 @@ function draw(){
  showInputAlerts();
  const oldCount=events.length;
  events=jobs.filter(e=>e[0]<=now);
+ if(live&&connected&&events.length<jobs.length)before(jobs[events.length][0]);
  if(!live)for(const event of events.slice(oldCount)){
   if(sim-event[0]*1000<1300)transfer(event);
  }
@@ -607,7 +636,7 @@ function draw(){
   const calls=[...active.values()].filter(e=>agent==='c'||e[3]===agent);
   let mode='wait',status='STANDBY';
   if(agent==='c'){
-   if(now-time<2&&(!live||active.size)){mode='work';status=from==='c'?'DISPATCH':'RECEIVE'}
+   if((!live||active.size)&&before(time+2)){mode='work';status=from==='c'?'DISPATCH':'RECEIVE'}
    else if(calls.length)status='WAIT ×'+calls.length;
    else if(issue){mode=issue==='unknown'?'unknown':'wait';status=issue==='unknown'?'UNKNOWN':'HOLD'}
    else {mode=resultPhase(latest);status=mode.toUpperCase()}
@@ -636,10 +665,20 @@ function draw(){
 }
 function paint(){
  now=live?Date.now()/1000:Math.floor(sim/1000);
- const second=Math.floor(now);
- if(second!==lastStep||now>=nextChange){nextChange=Infinity;draw();lastStep=second}
- map.classList.toggle('dark',playing&&!panel&&darkPhase(elapsed,rate));
- map.classList.toggle('stamp-dark',playing&&!panel&&darkPhase(elapsed,stampRate));
+ if(live){
+  clearTimeout(drawTimer);
+  cancelAnimationFrame(tick);
+  nextChange=Infinity;
+  draw();
+  if(!playing||panel||document.hidden)return;
+  if(nextChange<Infinity)drawTimer=setTimeout(paint,Math.min(2147483647,Math.ceil(nextChange*1000-Date.now())));
+  blink();
+  if(flights.length)tick=requestAnimationFrame(frame);
+  return;
+ }
+ if(now!==lastStep){nextChange=Infinity;draw();lastStep=now}
+ map.classList.toggle('dark',playing&&!panel&&darkPhase(elapsed,blinkRate(rate)));
+ map.classList.toggle('stamp-dark',playing&&!panel&&darkPhase(elapsed,blinkRate(stampRate)));
  moveTransfers();
 }
 function show(key){
@@ -647,7 +686,7 @@ function show(key){
  if(desktop)document.title=key?names[key]:'MAGI';
  q('.detail').hidden=!key;
  q('.map').hidden=q('.foot').hidden=!!key;
- if(!key){lastStep=null;if(live)paint();focusBack?.focus();return}
+ if(!key){lastStep=null;if(live&&!playing)paint();focusBack?.focus();return}
  q('.caption').textContent=names[key];
  q('.open-agy').hidden=!desktop||key!=='g';
  const prefs=key==='prefs';
@@ -676,16 +715,15 @@ function show(key){
  q('.close').focus();
 }
 function frame(ts){
- if(panel==='prefs'){
-  sample.classList.toggle('dark',darkPhase(ts,rate));
-  stampSample.classList.toggle('dark',darkPhase(ts,stampRate));
-  tick=requestAnimationFrame(frame);
+ if(live){
+  moveTransfers();
+  if(flights.length)tick=requestAnimationFrame(frame);
   return;
  }
  if(!document.hidden&&lastFrame!=null){
    const delta=Math.min(ts-lastFrame,100);
    elapsed+=delta;
-   if(!live)sim=Math.min(endTime,sim+delta*speed);
+   sim=Math.min(endTime,sim+delta*speed);
    paint();
    if(sim===endTime){playing=false;run();return}
  }
@@ -694,14 +732,27 @@ function frame(ts){
 }
 function run(){
  cancelAnimationFrame(tick);
+ clearTimeout(drawTimer);
+ clearTimeout(blinkTimer);
  lastFrame=null;
  const stopped=!playing||!!panel;
+ if(live){
+  lastPayload=undefined;
+  elapsed=playTime();
+  liveStart=stopped||document.hidden?null:performance.now();
+ }
  if(stopped)map.classList.remove('dark','stamp-dark');
  q('.play').dataset.stop=stopped?'yes':'no';
  q('.play').setAttribute('aria-label',sim===endTime?'다시 재생':stopped?'계속 재생':'일시 정지');
  q('.speed').textContent=speed+'×';
- if(!stopped||panel==='prefs')tick=requestAnimationFrame(frame);
+ if(document.hidden)return;
+ if(panel==='prefs')blink();
+ else if(!stopped){
+  if(live)paint();
+  else tick=requestAnimationFrame(frame);
+ }
 }
+document.addEventListener('visibilitychange',run);
 q('.speed').onclick=()=>{speed=rates[(rates.indexOf(speed)+1)%rates.length];run()};
 function openPanel(key){
  if(!panel)focusBack=document.activeElement;
@@ -736,7 +787,7 @@ function configure(){
 }
 function watchSessions(){return (desktop||details.checked)&&['c','x','g'].includes(panel)}
 function disconnect(){
- connected=false;clearTransfers();lastStep=null;paint();
+ connected=false;clearTransfers();paint();
  if(watchSessions())showSessions(panel);
 }
 function receive(data,state){
@@ -759,7 +810,7 @@ function receive(data,state){
   }
  }
  jobs=fresh;connected=true;revision=data;
- lastStep=null;paint();
+ paint();
 }
 async function refresh(){
  try{
@@ -773,11 +824,17 @@ async function refresh(){
  finally{setTimeout(refresh,1000)}
 }
 if(live){
- jobs=[];syncSettings();paint();run();
+ jobs=[];syncSettings();run();
  if(desktop){
   window.magiUpdate=payload=>{
+   if(payload===lastPayload)return;
+   lastPayload=payload;
    if(!payload){disconnect();return}
-   const [records,state]=JSON.parse(payload);
+   let data;
+   try{data=JSON.parse(payload)}catch{disconnect();return}
+   if(!Array.isArray(data?.[0])||!data[1]||typeof data[1]!=='object'){disconnect();return}
+   if(!playing||panel&&!watchSessions())return;
+   const [records,state]=data;
    receive(JSON.stringify(records),JSON.stringify(state));
   };
  }else refresh();

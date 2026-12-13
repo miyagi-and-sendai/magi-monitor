@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { transcript, reader } from './server.mjs';
+import { activityReader, quotaSnapshot } from './activity.mjs';
 
 const timestamp=new Date().toISOString();
 const use=(id,command)=>({timestamp,type:'assistant',message:{content:[{type:'tool_use',name:'Bash',id,input:{command}}]}});
@@ -61,7 +64,58 @@ test('read new UTF-8 lines once, expire unfinished calls, handle truncated logs'
   assert.deepEqual(read(),[]);
 });
 
-import { activityReader, quotaSnapshot } from './activity.mjs';
+test('skip bad blocks and records without losing later lines in the same buffer',t=>{
+  const root=mkdtempSync(join(tmpdir(),'magi-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,'project'),read=reader(root);
+  mkdirSync(dir);
+  const request=use('x','codex exec "first"'),reply=result('x','ok');
+  request.message.content.unshift(null,42);
+  reply.message.content.unshift(null);
+  const bad={...use('bad','agy -p "skip"'),timestamp:{toString:null}};
+  writeFileSync(join(dir,'test.jsonl'),'{tool_result\n'+
+    [request,reply,bad,use('g','agy -p "next"')].map(record=>JSON.stringify(record)).join('\n')+'\n');
+  for(let i=0;i<2;i++)assert.deepEqual(read().map(e=>e[5]),['first','ok','next']);
+});
+
+test('a project or log disappearing during a scan leaves other logs readable',t=>{
+  const root=mkdtempSync(join(tmpdir(),'magi-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const gone=join(root,'gone'),dir=join(root,'project');
+  const beforeStat=join(dir,'before-stat.jsonl'),beforeOpen=join(dir,'before-open.jsonl');
+  mkdirSync(gone);mkdirSync(dir);
+  for(const file of [beforeStat,beforeOpen])writeFileSync(file,JSON.stringify(use('g','agy -p "gone"'))+'\n');
+  writeFileSync(join(dir,'keep.jsonl'),JSON.stringify(use('x','codex exec "keep"'))+'\n');
+  const {readdirSync,statSync}=fs;
+  t.mock.method(fs,'readdirSync',(path,options)=>{
+    const list=readdirSync(path,options);
+    if(path===root)rmSync(gone,{recursive:true});
+    if(path===dir)rmSync(beforeStat);
+    return list;
+  });
+  t.mock.method(fs,'statSync',(path,options)=>{
+    const stat=statSync(path,options);
+    if(path===beforeOpen)rmSync(beforeOpen);
+    return stat;
+  });
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports()});
+  syncBuiltinESMExports();
+  assert.deepEqual(reader(root)().map(e=>e[5]),['keep']);
+  for(const path of [gone,beforeStat,beforeOpen])assert(!fs.existsSync(path));
+});
+
+test('desktop emits one JSON line per newline',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-desktop-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const child=spawnSync(process.execPath,['server.mjs','--desktop'],{
+    cwd:import.meta.dirname,env:{...process.env,HOME:home},input:'\n\n\n',encoding:'utf8',timeout:5000
+  });
+  assert.equal(child.status,0,child.stderr);
+  const lines=child.stdout.split('\n');
+  assert.equal(lines.pop(),'');
+  assert.equal(lines.length,3);
+  for(const line of lines)assert.deepEqual(JSON.parse(line),[[],{c:null,g:null,x:null,quota:{}}]);
+});
 
 test('CodexBar chooses the smaller remaining percentage and isolates Gemini quotas',t=>{
   const home=mkdtempSync(join(tmpdir(),'magi-usage-'));
@@ -284,7 +338,9 @@ test('Claude Desktop keeps an idle thread alert until the owner replies in that 
   ask({at:at+2800});
   relay('another-thread',3000,'owner',2500);
   assert.deepEqual(alerts(),['INPUT']);
-  assert(!JSON.stringify(desktop()).includes('private'));
+  // Only the app session ID leaves the collector, so the alert can open that chat.
+  assert.equal(desktop().c.tasks.find(t=>t.needs).thread,'local_private');
+  assert(!JSON.stringify(desktop()).replaceAll('local_private','').includes('private'));
   session('busy');
   assert.deepEqual(alerts(),['INPUT']);
   session('waiting','permission prompt');
@@ -301,6 +357,27 @@ test('Claude Desktop keeps an idle thread alert until the owner replies in that 
   relay('private-thread',5000,'owner',-2000);
   assert.deepEqual(alerts(),[]);
   assert.equal(activityReader(home,{desktop:true})().c.busy,0);
+});
+
+test('Claude Desktop clears an alert when the owner answers a card',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-claude-card-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const records=join(home,'Library/Application Support/Claude/claude-code-sessions/account/team');
+  const project=join(home,'.claude/projects/project');
+  for(const dir of [records,project])mkdirSync(dir,{recursive:true});
+  const desktop=activityReader(home,{desktop:true});
+  const at=Date.now()-30000;
+  writeFileSync(join(records,'local_private.json'),JSON.stringify({recordKind:'ccd',cliSessionId:'private',isArchived:false,standingAsk:{at}}));
+  const card=(received,picked)=>appendFileSync(join(project,'private.jsonl'),JSON.stringify({
+    type:'user',timestamp:new Date(at+received),hearthRelayThreadTs:'private-thread',
+    hearthRelayRows:[{author_kind:'owner',author_id:'owner-private',written_at:new Date(at-2000),text:'old'}],
+    message:{content:`<relay><note>\n      ${new Date(at+picked).toISOString()} Card: "private?" Picked: "yes" About it: "private"\n</note></relay>`}
+  })+'\n');
+  const alerts=()=>desktop().c?.tasks.map(t=>t.needs)??[];
+  card(-1000,-1500);
+  assert.deepEqual(alerts(),['INPUT']);
+  card(1000,500);
+  assert.deepEqual(alerts(),[]);
 });
 
 test('Codex requires a pending question, matches multi-question replies, and clears on stop',t=>{

@@ -21,7 +21,7 @@ export function updateLog(files,path,stat,create,filter){
       f.partial=lines.pop();
       for(const line of lines){
         if(!filter.test(line))continue;
-        try{f.ingest(JSON.parse(line))}catch(e){if(!(e instanceof SyntaxError))throw e}
+        try{f.ingest(JSON.parse(line))}catch{continue}
       }
     }
     f.mtime=stat.mtimeMs;
@@ -34,7 +34,7 @@ function running(pid){
   try{process.kill(pid,0);return true}catch{return false}
 }
 
-function entries(root){
+export function entries(root){
   try{return readdirSync(root,{withFileTypes:true})}catch{return []}
 }
 
@@ -136,7 +136,7 @@ function codexLog(){
 
 function desktopAsks(home,cache,seen,now){
   const root=join(home,'Library','Application Support','Claude','claude-code-sessions');
-  const asks=new Map();
+  const asks=new Map(),local=new Map();
   function scan(dir,depth){
     for(const file of entries(dir)){
       const path=join(dir,file.name);
@@ -151,16 +151,18 @@ function desktopAsks(home,cache,seen,now){
           item={mtimeMs,size,ino};
           if(recordKind==='ccd'&&isArchived===false&&typeof cliSessionId==='string'&&cliSessionId){
             item.log=cliSessionId+'.jsonl';
+            item.id=file.name.slice(0,-5);
             item.at=standingAsk?.at;
           }
           cache.set(path,item);
         }
+        if(item.log)local.set(item.log,item.id);
         if(Number.isSafeInteger(item.at)&&item.at>0&&item.at<=now)asks.set(item.log,item.at);
       }catch{continue}
     }
   }
   scan(root,2);
-  return asks;
+  return {asks,local};
 }
 
 function recordClaudeWake(threads,content){
@@ -198,6 +200,12 @@ function claudeLog(){
         const written=Date.parse(row.written_at);
         if(Number.isFinite(written))thread.owner=Math.max(thread.owner,written);
       }
+      // A card answer reaches the session only as a line in the server's relay note.
+      const relayText=queued?attachment.prompt:message?.content;
+      if(typeof relayText==='string')for(const [,picked] of relayText.matchAll(/^\s*(\d{4}-\d\d-\d\dT[\d:.]+Z) Card: .* Picked: /gm)){
+        const answered=Date.parse(picked);
+        if(Number.isFinite(answered))thread.owner=Math.max(thread.owner,answered);
+      }
       state.threads.set(hearthRelayThreadTs,thread);
     }
     if(type!=='assistant'&&type!=='user')return;
@@ -217,7 +225,8 @@ function unanswered(threads,at){
   return candidates.length===1&&candidates[0].owner>0&&candidates[0].owner<at;
 }
 
-function claudeActivity(root,read,now,asks){
+// local maps a CLI log to its Claude app session, so an alert can open that chat.
+function claudeActivity(root,read,now,{asks,local}){
   const states=[],recent=new Map(),dir=join(root,'sessions');
   for(const file of entries(dir)){
     if(!file.isFile()||!/^\d+\.json$/.test(file.name))continue;
@@ -227,7 +236,7 @@ function claudeActivity(root,read,now,asks){
       if(kind!=='interactive'||file.name!==pid+'.json'||!Number.isFinite(at)||!running(pid))continue;
       if(status==='waiting'&&['permission prompt','input needed'].includes(waitingFor)){
         asks.delete(sessionId+'.jsonl');
-        states.push({busy:true,at:at/1000,kind:'WAITING',needs:waitingFor==='permission prompt'?'APPROVAL':'INPUT'});
+        states.push({busy:true,at:at/1000,kind:'WAITING',needs:waitingFor==='permission prompt'?'APPROVAL':'INPUT',thread:local.get(sessionId+'.jsonl')});
         continue;
       }
       if(status!=='busy'&&status!=='idle')continue;
@@ -250,8 +259,8 @@ function claudeActivity(root,read,now,asks){
           const task=read(path,statSync(path),claudeLog,/"type"\s*:\s*"(?:assistant|user|queue-operation|queued_command)"/);
           if(session&&task.changed>=session.at-2)Object.assign(session,task);
           if(unanswered(task.threads,ask)){
-            if(session?.busy)session.needs='INPUT';
-            else states.push({busy:true,at:ask/1000,kind:'WAITING',needs:'INPUT'});
+            if(session?.busy)Object.assign(session,{needs:'INPUT',thread:local.get(file.name)});
+            else states.push({busy:true,at:ask/1000,kind:'WAITING',needs:'INPUT',thread:local.get(file.name)});
           }
         }catch{continue}
       }
@@ -385,8 +394,8 @@ export function activityReader(home=homedir(),{desktop=false}={}){
     }
     scan(join(home,'.codex','sessions'),'x',3);
     scan(join(home,'.gemini','antigravity-cli','log'),'g');
-    const asks=desktop?desktopAsks(home,cache,seen,now):new Map();
-    const claude=claudeActivity(join(home,'.claude'),read,now,asks);
+    const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),local:new Map()};
+    const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions);
     for(const file of cache.keys())if(!seen.has(file))cache.delete(file);
     return {c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
   };

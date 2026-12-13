@@ -1,6 +1,6 @@
-import { activityReader, quotaSnapshot, updateLog } from "./activity.mjs";
+import { activityReader, entries, quotaSnapshot, updateLog } from "./activity.mjs";
 import { createServer } from 'node:http';
-import { readdirSync, statSync, readFileSync } from 'node:fs';
+import { statSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -68,13 +68,14 @@ function commands(command,depth=0){
 export function transcript(){
   const tools=new Map(), tasks=new Map(), calls=[];
   function ingest(record){
+    if(!record||typeof record!=='object')return;
     const {type,message,toolUseResult:r}=record;
     const time=Date.parse(record.timestamp);
     if(!Number.isFinite(time))return;
     const content=message?.content;
     const blocks=Array.isArray(content)?content:[];
     if(type==='assistant')for(const b of blocks){
-      if(b.type!=='tool_use'||b.name!=='Bash'||!b.id||tools.has(b.id))continue;
+      if(b?.type!=='tool_use'||b.name!=='Bash'||!b.id||tools.has(b.id))continue;
       const cmd=b.input?.command;
       if(typeof cmd!=='string'||!/(?:codex|agy)\b/.test(cmd))continue;
       const batch=commands(cmd);
@@ -86,7 +87,7 @@ export function transcript(){
       tools.set(b.id,{batch,indirect,excerpt:batch.length===1&&(echoed||filtered)});
     }
     if(type==='user')for(const b of blocks){
-      if(b.type!=='tool_result')continue;
+      if(b?.type!=='tool_result')continue;
       const group=tools.get(b.tool_use_id);
       if(!group)continue;
       if(r?.backgroundTaskId){tasks.set(r.backgroundTaskId,group);continue}
@@ -125,19 +126,20 @@ export function reader(root=join(homedir(),'.claude','projects')){
   return function snapshot(now=Date.now()){
     const seen=new Set(), all=[];
     const cutoff=now-72*hour;
-    let projects;
-    try{projects=readdirSync(root,{withFileTypes:true})}catch(error){if(error.code==='ENOENT')return [];throw error}
-    for(const project of projects){
+    for(const project of entries(root)){
       if(!project.isDirectory())continue;
       const dir=join(root,project.name);
-      for(const file of readdirSync(dir,{withFileTypes:true})){
+      for(const file of entries(dir)){
         if(!file.isFile()||!file.name.endsWith('.jsonl'))continue;
         const path=join(dir,file.name);
-        const stat=statSync(path,{throwIfNoEntry:false});
-        if(!stat||stat.mtimeMs<cutoff)continue;
-        updateLog(files,path,stat,transcript,/tool_result|task-notification|tool_use/);
+        let log;
+        try{
+          const stat=statSync(path);
+          if(stat.mtimeMs<cutoff)continue;
+          log=updateLog(files,path,stat,transcript,/tool_result|task-notification|tool_use/);
+        }catch{continue}
         seen.add(path);
-        for(const call of files.get(path).calls)if(call.time>=cutoff)all.push(call);
+        for(const call of log.calls)if(call.time>=cutoff)all.push(call);
       }
     }
     for(const path of files.keys())if(!seen.has(path))files.delete(path);
@@ -157,7 +159,7 @@ if(import.meta.main&&process.argv.includes('--desktop')){
   const home=homedir(),snapshot=reader(),activity=activityReader(home,{desktop:true});
   const widgetAccess={};
   let quota={},refreshAt=0;
-  process.stdin.on('data',()=>{
+  function respond(){
     let message;
     const now=Date.now();
     if(now>=refreshAt){
@@ -166,6 +168,9 @@ if(import.meta.main&&process.argv.includes('--desktop')){
     }
     try{message=JSON.stringify([snapshot(),{...activity(),quota}])}catch{message=''}
     process.stdout.write(message+'\n');
+  }
+  process.stdin.on('data',chunk=>{
+    for(const byte of chunk)if(byte===10)respond();
   });
 }else if(import.meta.main){
   const address='127.0.0.1',port=Number(process.env.PORT||4371);

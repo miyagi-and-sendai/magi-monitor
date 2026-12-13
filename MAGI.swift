@@ -83,7 +83,8 @@ final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private var helper: Process?
     private var timer: Timer?
     private var input: FileHandle?
-    private var waiting = false
+    private var waitingSince: TimeInterval?
+    private var retryDelay: TimeInterval = 1
     private var pending = Data()
     private let defaults = UserDefaults.standard
 
@@ -164,7 +165,7 @@ final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         return true
     }
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
-        if helper == nil { startReader() }
+        if timer == nil { startReader() }
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
 
@@ -176,51 +177,85 @@ final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         worker.standardInput = source
         worker.standardOutput = output
         worker.standardError = FileHandle.nullDevice
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        helper = worker
+        input = source.fileHandleForWriting
+        _ = fcntl(source.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        worker.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async { self?.disconnected(process) }
+        }
+        output.fileHandleForReading.readabilityHandler = { [weak self, weak worker] handle in
             let bytes = handle.availableData
             if bytes.isEmpty { handle.readabilityHandler = nil }
-            DispatchQueue.main.async { self?.accept(bytes) }
+            DispatchQueue.main.async {
+                guard let self, let worker, self.helper === worker else { return }
+                if bytes.isEmpty { self.disconnected(worker) }
+                else { self.accept(bytes) }
+            }
         }
         do { try worker.run() } catch {
+            if retryDelay > 1 { disconnected(worker); return }
+            stopReader()
             let alert = NSAlert(error: error)
             alert.informativeText = "/opt/homebrew/bin/node 실행을 확인해 주세요."
             alert.runModal()
             NSApp.terminate(nil)
             return
         }
-        helper = worker
-        input = source.fileHandleForWriting
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.requestUpdate() }
         }
         requestUpdate()
     }
     private func requestUpdate() {
-        guard !waiting, helper?.isRunning == true, !panel.isMiniaturized else { return }
-        do {
-            try input?.write(contentsOf: Data([10]))
-            waiting = true
-        } catch { web.evaluateJavaScript("window.magiUpdate(null)") }
-    }
-    private func accept(_ bytes: Data) {
-        if bytes.isEmpty {
-            timer?.invalidate()
-            web.evaluateJavaScript("window.magiUpdate(null)")
+        guard let worker = helper, let input else { return }
+        guard worker.isRunning else { disconnected(worker); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let waitingSince {
+            if now - waitingSince >= 10 { disconnected(worker) }
             return
         }
+        guard !panel.isMiniaturized else { return }
+        do {
+            try input.write(contentsOf: Data([10]))
+            waitingSince = now
+        } catch { disconnected(worker) }
+    }
+    private func accept(_ bytes: Data) {
         pending.append(bytes)
-        guard pending.last == 10 else { return }
-        let line = String(decoding: pending.dropLast(), as: UTF8.self)
-        pending.removeAll(keepingCapacity: true)
-        waiting = false
-        web.callAsyncJavaScript("window.magiUpdate(line)", arguments: ["line":line],
-                                in: nil, in: .page, completionHandler: nil)
+        while let end = pending.firstIndex(of: 10) {
+            let packet = pending[..<end]
+            if retryDelay > 1, (try? JSONSerialization.jsonObject(with: packet)) is [Any] {
+                retryDelay = 1
+            }
+            let line = String(decoding: packet, as: UTF8.self)
+            pending.removeSubrange(...end)
+            waitingSince = nil
+            web.callAsyncJavaScript("window.magiUpdate(line)", arguments: ["line":line],
+                                    in: nil, in: .page, completionHandler: nil)
+        }
     }
-    func applicationWillTerminate(_ notification: Notification) {
+    private func stopReader() {
         timer?.invalidate()
+        timer = nil
+        let worker = helper
+        helper = nil
+        waitingSince = nil
+        pending.removeAll()
+        (worker?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         try? input?.close()
-        if helper?.isRunning == true { helper?.terminate() }
+        input = nil
+        if worker?.isRunning == true { worker?.terminate() }
     }
+    private func disconnected(_ worker: Process) {
+        guard helper === worker else { return }
+        stopReader()
+        web.evaluateJavaScript("window.magiUpdate(null)")
+        timer = Timer.scheduledTimer(withTimeInterval: retryDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.startReader() }
+        }
+        retryDelay = min(30, retryDelay * 2)
+    }
+    func applicationWillTerminate(_ notification: Notification) { stopReader() }
 }
 
 extension Monitor: NSWindowDelegate, WKScriptMessageHandler {
@@ -239,9 +274,15 @@ extension Monitor: NSWindowDelegate, WKScriptMessageHandler {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        if bundle == "com.openai.codex", let raw = value["thread"] as? String,
-           let id = UUID(uuidString: raw),
-           let url = URL(string: "codex://threads/\(id.uuidString.lowercased())") {
+        let raw = value["thread"] as? String
+        var link: URL?
+        if bundle == "com.openai.codex", let raw, let id = UUID(uuidString: raw) {
+            link = URL(string: "codex://threads/\(id.uuidString.lowercased())")
+        } else if bundle == "com.anthropic.claudefordesktop", let raw,
+                  raw.range(of: "^local_[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil {
+            link = URL(string: "claude://code/continue?session=\(raw)")
+        }
+        if let url = link {
             workspace.open([url], withApplicationAt: app, configuration: config) { _, error in
                 if error != nil {
                     Task { @MainActor in
