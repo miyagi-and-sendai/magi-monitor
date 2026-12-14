@@ -620,12 +620,42 @@ test('a quiet Codex log stays while a process holds its thread writer lock',t=>{
   ].map(r=>JSON.stringify(r)+'\n').join(''));
   fs.utimesSync(log,old,old);
   const busy=()=>{const r=activityReader(root)();return [r.x?.busy??0,r.execs.length]};
-  assert.deepEqual(busy(),[0,0],'no lock: the log ages out after an hour');
+  assert.deepEqual(busy(),[0,1],'no lock: the log leaves the status scan and only feeds pairing');
   writeFileSync(lock,'');
-  assert.deepEqual(busy(),[0,0],'a lock file nobody holds is left over from a killed run');
+  assert.deepEqual(busy(),[0,1],'a lock file nobody holds is left over from a killed run');
   const fd=fs.openSync(lock,'r');
   t.after(()=>{try{fs.closeSync(fd)}catch{}});
   assert.deepEqual(busy(),[1,1],'a held lock keeps the run busy and pairable');
   fs.closeSync(fd);
-  assert.deepEqual(busy(),[0,0]);
+  assert.deepEqual(busy(),[0,1]);
+});
+
+test('a restarted reader still finds codex exec runs that ended more than an hour ago',t=>{
+  const root=mkdtempSync(join(tmpdir(),'magi-codex-past-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const folder=join(root,'.codex/sessions/2026/12/14');
+  mkdirSync(folder,{recursive:true});
+  const write=(name,age,meta,end)=>{
+    const at=Date.now()-age,path=join(folder,name);
+    const rows=[
+      {timestamp:new Date(at).toISOString(),type:'session_meta',payload:{originator:'codex_exec',source:'exec',cwd:'/repo',...meta}},
+      {timestamp:new Date(at+1000).toISOString(),type:'event_msg',payload:{type:'task_started'}},
+      {timestamp:new Date(at+2000).toISOString(),type:'response_item',payload:{type:'message',role:'assistant',content:'x'.repeat(300*1024)}},
+      end&&{timestamp:new Date(at+3000).toISOString(),type:'event_msg',payload:{type:end,last_agent_message:'private reply'}}
+    ];
+    writeFileSync(path,rows.filter(Boolean).map(r=>JSON.stringify(r)+'\n').join(''));
+    const time=new Date(at+60000);
+    fs.utimesSync(path,time,time);
+    return at/1000;
+  };
+  const done=write('rollout-done.jsonl',3*3600000,{},'task_complete');
+  const stopped=write('rollout-stopped.jsonl',4*3600000,{},'turn_aborted');
+  const open=write('rollout-open.jsonl',5*3600000,{});
+  write('rollout-guardian.jsonl',3*3600000,{source:{subagent:{other:'guardian'}}},'task_complete');
+  write('rollout-tui.jsonl',3*3600000,{originator:'codex_cli_rs',source:'cli'},'task_complete');
+  write('rollout-expired.jsonl',80*3600000,{},'task_complete');
+  const runs=()=>activityReader(root)().execs.map(r=>[r.start,r.end!=null,!!r.aborted,r.reply??null]).sort((a,b)=>a[0]-b[0]);
+  assert.deepEqual(runs(),[[open,false,false,null],[stopped,true,true,'private reply'],[done,true,false,'private reply']]);
+  const read=activityReader(root);
+  assert.equal(read().x,null,'old runs only feed pairing, not the Codex status');
 });

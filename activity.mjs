@@ -409,6 +409,27 @@ export function quotaSnapshot(home=homedir(),now=Date.now(),access={}){
   return quota;
 }
 
+// A finished `codex exec` run whose log left the hourly scan: its first line names the run and its end sits near the tail.
+// Delegations stay on screen for 72 hours, so this lets a restarted app still close them.
+function pastRun(path,stat){
+  const fd=openSync(path,'r');
+  try{
+    const read=(at,size)=>{const buf=Buffer.alloc(size);return buf.toString('utf8',0,readSync(fd,buf,0,size,at))};
+    const head=read(0,Math.min(stat.size,256*1024)),first=head.indexOf('\n');
+    if(first<0||!/"type"\s*:\s*"session_meta"/.test(head.slice(0,first))||!head.slice(0,first).includes('"codex_exec"'))return null;
+    const log=codexLog();
+    log.ingest(JSON.parse(head.slice(0,first)));
+    if(!log.exec.run)return null;
+    const from=Math.max(first+1,stat.size-256*1024);
+    for(const line of read(from,stat.size-from).split('\n')){
+      if(!/"type"\s*:\s*"(?:task_complete|turn_aborted)"/.test(line))continue;
+      try{log.ingest(JSON.parse(line))}catch{continue}
+      if(log.exec.run.end!=null)break;
+    }
+    return log.exec.run;
+  }finally{closeSync(fd)}
+}
+
 // Codex keeps thread-writer-locks/<thread>.lock while a process writes that thread, and removes it on exit.
 // A process killed outright leaves the file, so a lock is trusted only after lsof shows a holder, checked at most once a minute.
 function codexLocks(dir){
@@ -431,9 +452,9 @@ function codexLocks(dir){
 }
 
 export function activityReader(home=homedir(),{desktop=false}={}){
-  const cache=new Map(),beginPoll=cachedEntries(),locks=codexLocks(join(home,'.codex','thread-writer-locks'));
+  const cache=new Map(),past=new Map(),beginPoll=cachedEntries(),locks=codexLocks(join(home,'.codex','thread-writer-locks'));
   return function activity(now=Date.now(),list=beginPoll()){
-    const seen=new Set(),codex=[],gemini=[],execs=[],locked=locks(now,list);
+    const seen=new Set(),kept=new Set(),codex=[],gemini=[],execs=[],locked=locks(now,list);
     function read(path,stat,create,filter){
       seen.add(path);
       return updateLog(cache,path,stat,create,filter).state;
@@ -447,7 +468,14 @@ export function activityReader(home=homedir(),{desktop=false}={}){
           const stat=statSync(path);
           const id=agent==='x'?file.name.match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1]:undefined;
           // A Codex run waiting on one long command writes nothing, so its log stays while its writer lock is held.
-          if(now-stat.mtimeMs>3600000&&!(id&&locked(id)))continue;
+          if(now-stat.mtimeMs>3600000&&!(id&&locked(id))){
+            if(agent!=='x'||now-stat.mtimeMs>72*3600000)continue;
+            let item=past.get(path);
+            if(item?.mtimeMs!==stat.mtimeMs||item.size!==stat.size)past.set(path,item={mtimeMs:stat.mtimeMs,size:stat.size,run:pastRun(path,stat)});
+            kept.add(path);
+            if(item.run)execs.push(item.run);
+            continue;
+          }
           if(agent==='x'){
             seen.add(path);
             const log=updateLog(cache,path,stat,codexLog,/"type"\s*:\s*"(?:session_meta|task_started|task_complete|turn_aborted|user_message|message|function_call|function_call_output|custom_tool_call|web_search_call)"/);
@@ -471,6 +499,7 @@ export function activityReader(home=homedir(),{desktop=false}={}){
     const desktopSessions=desktop?desktopAsks(home,cache,seen,now):{asks:new Map(),waits:new Map(),local:new Map()};
     const claude=claudeActivity(join(home,'.claude'),read,now,desktopSessions,list);
     for(const file of cache.keys())if(!seen.has(file))cache.delete(file);
+    for(const file of past.keys())if(!kept.has(file))past.delete(file);
     const result={c:aggregate(claude),g:aggregate(gemini),x:aggregate(codex)};
     // Kept out of JSON: the delegation reader uses it to close detached Codex runs.
     Object.defineProperty(result,'execs',{value:execs});
