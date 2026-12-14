@@ -234,9 +234,13 @@ function claudeLog(){
       }
       // A card answer reaches the session only as a line in the server's relay note.
       const relayText=queued?attachment.prompt:message?.content;
-      if(typeof relayText==='string')for(const [,picked] of relayText.matchAll(/^\s*(\d{4}-\d\d-\d\dT[\d:.]+Z) Card: .* Picked: /gm)){
-        const answered=Date.parse(picked);
-        if(Number.isFinite(answered))thread.owner=Math.max(thread.owner,answered);
+      if(typeof relayText==='string'){
+        for(const [,picked] of relayText.matchAll(/^\s*(\d{4}-\d\d-\d\dT[\d:.]+Z) Card: .* Picked: /gm)){
+          const answered=Date.parse(picked);
+          if(Number.isFinite(answered))thread.owner=Math.max(thread.owner,answered);
+        }
+        // A coordinator note decides for the owner, so a question asked before it is settled.
+        if(/^\s*<relay from="coordinator"[^>]*>[\s\S]*<note>/.test(relayText))thread.owner=Math.max(thread.owner,changed*1000);
       }
       state.threads.set(hearthRelayThreadTs,thread);
     }

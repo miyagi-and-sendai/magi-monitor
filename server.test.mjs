@@ -490,6 +490,29 @@ test('Claude Desktop clears an alert when the owner answers a card',t=>{
   assert.deepEqual(alerts(),[]);
 });
 
+test('Claude Desktop clears an alert when the coordinator decides after the question',t=>{
+  const home=mkdtempSync(join(tmpdir(),'magi-claude-coordinator-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const records=join(home,'Library/Application Support/Claude/claude-code-sessions/account/team');
+  const project=join(home,'.claude/projects/project');
+  for(const dir of [records,project])mkdirSync(dir,{recursive:true});
+  const desktop=activityReader(home,{desktop:true});
+  const at=Date.now()-30000;
+  writeFileSync(join(records,'local_private.json'),JSON.stringify({recordKind:'ccd',cliSessionId:'private',isArchived:false,standingAsk:{at}}));
+  const relay=(received,content)=>appendFileSync(join(project,'private.jsonl'),JSON.stringify({
+    type:'user',timestamp:new Date(at+received),hearthRelayThreadTs:'private-thread',
+    hearthRelayRows:[{author_kind:'owner',author_id:'owner-private',written_at:new Date(at-2000),text:'old'}],
+    message:{content}
+  })+'\n');
+  const alerts=()=>desktop().c?.tasks.map(t=>t.needs)??[];
+  relay(-1000,'<relay from="coordinator" session="s">\n  <note>\n    earlier decision\n  </note>\n</relay>');
+  assert.deepEqual(alerts(),['INPUT'],'a note before the question does not answer it');
+  relay(1000,'<relay from="coordinator" session="s">\n  <cited author="user">old</cited>\n</relay>');
+  assert.deepEqual(alerts(),['INPUT'],'a relay without a note does not answer it');
+  relay(2000,'<relay from="coordinator" session="s">\n  <note>\n    Proceed with option A.\n  </note>\n</relay>');
+  assert.deepEqual(alerts(),[]);
+});
+
 test('Claude Desktop flags a finished turn whose summary asks the user to act',t=>{
   const home=mkdtempSync(join(tmpdir(),'magi-claude-summary-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
