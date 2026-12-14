@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync, openSync, closeSync, readSync } fr
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { spawnSync } from 'node:child_process';
 
 export function updateLog(files,path,stat,create,filter,parse=JSON.parse){
   let f=files.get(path);
@@ -408,10 +409,31 @@ export function quotaSnapshot(home=homedir(),now=Date.now(),access={}){
   return quota;
 }
 
+// Codex keeps thread-writer-locks/<thread>.lock while a process writes that thread, and removes it on exit.
+// A process killed outright leaves the file, so a lock is trusted only after lsof shows a holder, checked at most once a minute.
+function codexLocks(dir){
+  let checked=-Infinity,held=new Set();
+  return (now,list)=>{
+    const names=list(dir).filter(f=>f.isFile()&&/^[\w-]+\.lock$/.test(f.name)).map(f=>f.name);
+    let fresh=false;
+    return id=>{
+      const name=id+'.lock';
+      if(!names.includes(name))return false;
+      if(!fresh&&now-checked>=60000){
+        fresh=true;
+        checked=now;
+        const {stdout}=spawnSync('lsof',['-F','n','--',...names.map(n=>join(dir,n))],{encoding:'utf8',timeout:5000});
+        held=new Set(String(stdout||'').split('\n').filter(l=>l.startsWith('n')).map(l=>l.slice(l.lastIndexOf('/')+1)));
+      }
+      return held.has(name);
+    };
+  };
+}
+
 export function activityReader(home=homedir(),{desktop=false}={}){
-  const cache=new Map(),beginPoll=cachedEntries();
+  const cache=new Map(),beginPoll=cachedEntries(),locks=codexLocks(join(home,'.codex','thread-writer-locks'));
   return function activity(now=Date.now(),list=beginPoll()){
-    const seen=new Set(),codex=[],gemini=[],execs=[];
+    const seen=new Set(),codex=[],gemini=[],execs=[],locked=locks(now,list);
     function read(path,stat,create,filter){
       seen.add(path);
       return updateLog(cache,path,stat,create,filter).state;
@@ -423,14 +445,16 @@ export function activityReader(home=homedir(),{desktop=false}={}){
         if(!file.isFile()||!(agent==='x'?/^rollout-.*\.jsonl$/:/^cli-.*\.log$/).test(file.name))continue;
         try{
           const stat=statSync(path);
-          if(now-stat.mtimeMs>3600000)continue;
+          const id=agent==='x'?file.name.match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1]:undefined;
+          // A Codex run waiting on one long command writes nothing, so its log stays while its writer lock is held.
+          if(now-stat.mtimeMs>3600000&&!(id&&locked(id)))continue;
           if(agent==='x'){
             seen.add(path);
             const log=updateLog(cache,path,stat,codexLog,/"type"\s*:\s*"(?:session_meta|task_started|task_complete|turn_aborted|user_message|message|function_call|function_call_output|custom_tool_call|web_search_call)"/);
             const state=log.state;
             if(log.exec.run)execs.push(log.exec.run);
             if(state.at!=null){
-              const thread=desktop&&state.needs?file.name.match(/-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i)?.[1]:undefined;
+              const thread=desktop&&state.needs?id:undefined;
               codex.push({...state,thread});
             }
           }else{

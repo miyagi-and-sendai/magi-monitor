@@ -606,3 +606,26 @@ test('Codex reader reports codex exec runs without putting them in the JSON',t=>
   assert.equal(act.execs[0].end-act.execs[0].start,9);
   assert(!JSON.stringify(act).includes('execs'));
 });
+
+test('a quiet Codex log stays while a process holds its thread writer lock',t=>{
+  const root=mkdtempSync(join(tmpdir(),'magi-codex-lock-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const folder=join(root,'.codex/sessions/2026/12/14'),locks=join(root,'.codex/thread-writer-locks');
+  for(const dir of [folder,locks])mkdirSync(dir,{recursive:true});
+  const id='01a27224-4015-7672-b3d3-b67af95499ab',log=join(folder,`rollout-2026-12-14T10-21-48-${id}.jsonl`),lock=join(locks,id+'.lock');
+  const at=Date.now()-3*3600000,old=new Date(at+60000);
+  writeFileSync(log,[
+    {timestamp:new Date(at).toISOString(),type:'session_meta',payload:{originator:'codex_exec',source:'exec',cwd:'/repo'}},
+    {timestamp:new Date(at+1000).toISOString(),type:'event_msg',payload:{type:'task_started'}}
+  ].map(r=>JSON.stringify(r)+'\n').join(''));
+  fs.utimesSync(log,old,old);
+  const busy=()=>{const r=activityReader(root)();return [r.x?.busy??0,r.execs.length]};
+  assert.deepEqual(busy(),[0,0],'no lock: the log ages out after an hour');
+  writeFileSync(lock,'');
+  assert.deepEqual(busy(),[0,0],'a lock file nobody holds is left over from a killed run');
+  const fd=fs.openSync(lock,'r');
+  t.after(()=>{try{fs.closeSync(fd)}catch{}});
+  assert.deepEqual(busy(),[1,1],'a held lock keeps the run busy and pairable');
+  fs.closeSync(fd);
+  assert.deepEqual(busy(),[0,0]);
+});
