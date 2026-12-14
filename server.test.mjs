@@ -66,6 +66,22 @@ test('detached codex exec: cd, -C, cat >> prompt, and 2>&1 is not a detach',()=>
   assert.equal(calls[1].detached,undefined);
   assert.equal(calls[1].mode,'unknown');
 });
+test('ssh runs the delegation on another host and closes when ssh returns',()=>{
+  const {ingest,calls}=transcript();
+  ingest(use('a',String.raw`ssh -o ConnectTimeout=5 -p 22 user@lab-1 "cd ~/w && codex exec -s read-only \"[DELEGATED] 원격 작업\" </dev/null"`));
+  ingest(use('b',"ssh -tt lab-2 'bash -lc \"agy --mode plan -p=리뷰\"'"));
+  ingest(use('c',String.raw`ssh lab-1 "nohup codex exec \"[DELEGATED] 배경\" > o.log 2>&1 &"`));
+  ingest(use('d','ssh lab-1 ls; ssh -i ~/.ssh/k lab-1'));
+  assert.deepEqual(calls.map(c=>[c.target,c.host,c.prompt,c.detached]),[
+    ['x','lab-1','[DELEGATED] 원격 작업',undefined],
+    ['g','lab-2','리뷰',undefined],
+    ['x','lab-1','[DELEGATED] 배경',undefined]
+  ]);
+  ingest(result('a','원격 응답'));
+  ingest(result('c','4242'));
+  assert.deepEqual([calls[0].mode,calls[0].body],['done','원격 응답']);
+  assert.equal(calls[2].mode,'unknown','a background job is still running after ssh returns');
+});
 test('a detached codex exec closes when its Codex run completes',t=>{
   const root=mkdtempSync(join(tmpdir(),'magi-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));

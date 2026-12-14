@@ -11,6 +11,19 @@ const clean=text=>String(text||'').trim()
   .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|AIza[\w-]{25,})/g,'[가림]')
   .slice(0,12000);
 
+// ssh [options] host [command...]: the remote command is the rest of the line, joined by spaces as ssh does.
+const sshArgOptions='BbcDEeFIiJLlmOoPpQRSWw';
+function sshCommand(args){
+  let i=0;
+  for(;i<args.length&&args[i].startsWith('-');i++){
+    if(args[i]==='--'){i++;break}
+    const flags=args[i].slice(1),at=[...flags].findIndex(f=>sshArgOptions.includes(f));
+    if(at===flags.length-1)i++;
+  }
+  const host=args[i]?.split('@').pop();
+  return {host:host&&/^[\w.-]+$/.test(host)?host:null,remote:args.slice(i+1).join(' ')};
+}
+
 // Tokenize literal arguments only. Never run shell code or follow paths found in a log.
 const words=/"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\d*[<>]&\d+|&&|\|\||[;&|()\n]|[^\s"';&|()]+/g;
 function commands(command,depth=0,cwd=null){
@@ -35,8 +48,19 @@ function commands(command,depth=0,cwd=null){
     }
     if(args[0]==='timeout'||args[0]==='gtimeout')args.splice(0,2);
     const bin=args[0]?.split('/').pop();
-    if(!depth&&['bash','sh','zsh'].includes(bin)&&/^-[a-z]*c$/.test(args[1])) {
-      calls.push(...commands(args[2]||'',1,cwd));return;
+    if(depth<2&&['bash','sh','zsh'].includes(bin)&&/^-[a-z]*c$/.test(args[1])) {
+      calls.push(...commands(args[2]||'',depth+1,cwd));return;
+    }
+    // A command run on another host: the link closes when ssh returns. Its Codex logs are not here to pair with.
+    if(!depth&&bin==='ssh'){
+      const {host,remote}=sshCommand(args.slice(1));
+      if(host&&remote)for(const call of commands(remote,1,null)){
+        // A remote job left in the background ends after ssh returns, so ssh's output is not its reply.
+        if(call.detached)call.background=true;
+        delete call.detached;delete call.dir;
+        calls.push({...call,host});
+      }
+      return;
     }
     const gem=bin==='agy'&&args.some(v=>/^(?:-p|--print|--prompt)(=|$)/.test(v));
     if(!gem&&!(bin==='codex'&&['exec','review'].includes(args[1])))return;
@@ -70,7 +94,7 @@ function commands(command,depth=0,cwd=null){
     const token=m[0];
     if(/^(?:[;&|()\n]|&&|\|\|)$/.test(token)){inspect(token);args=[];continue}
     const quoted=/^['"]/.test(token);
-    const value=quoted?token.slice(1,-1):token;
+    const value=!quoted?token:token[0]==='"'?token.slice(1,-1).replace(/\\(["\\$`])/g,'$1'):token.slice(1,-1);
     if(quoted&&args.at(-1)?.endsWith('='))args[args.length-1]+=value;
     else args.push(value);
   }
@@ -92,7 +116,7 @@ export function transcript(){
       if(typeof cmd!=='string'||!/(?:codex|agy)\b/.test(cmd))continue;
       const batch=commands(cmd,0,typeof record.cwd==='string'?record.cwd:null);
       if(!batch.length)continue;
-      const indirect=batch.length>1||/(?:^|\s)(?:1?>{1,2}(?!&)|&(?:\s*\)|\s*$))|\b(?:bash|sh|zsh)\s+-[a-z]*c\b/m.test(cmd);
+      const indirect=batch.length>1||batch.some(c=>c.background)||/(?:^|\s)(?:1?>{1,2}(?!&)|&(?:\s*\)|\s*$))|\b(?:bash|sh|zsh)\s+-[a-z]*c\b/m.test(cmd);
       for(const call of batch){call.time=time;calls.push(call)}
       const echoed=/>\s*([^\s;]+)\s*(?:2>&1)?;\s*(?:cat|(?:head|tail)\s+(?:-c\s+\d+|-\d+))\s+\1\s*$/.test(cmd);
       const filtered=/\|\s*(?:head|tail|grep)\b[^;\n]*$/.test(cmd);
@@ -181,8 +205,9 @@ export function reader(root=join(homedir(),'.claude','projects')){
         }else running=!!run;
       }
       const stale=!c.end&&!running&&now-c.time>hour;
-      events.push([c.time/1000,key,'c',c.target,c.op,c.prompt,stale?'unknown':null]);
-      if(c.end)events.push([c.end/1000,key,c.target,'c',c.mode==='done'?'응답':c.mode==='error'?'호출 실패':'응답 미확인',c.body,c.mode]);
+      const at=c.host?' @ '+c.host:'';
+      events.push([c.time/1000,key,'c',c.target,c.op+at,c.prompt,stale?'unknown':null]);
+      if(c.end)events.push([c.end/1000,key,c.target,'c',(c.mode==='done'?'응답':c.mode==='error'?'호출 실패':'응답 미확인')+at,c.body,c.mode]);
     }
     return events.sort((a,b)=>a[0]-b[0]);
   };
