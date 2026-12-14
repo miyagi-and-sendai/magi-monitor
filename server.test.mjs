@@ -483,6 +483,9 @@ test('Claude Desktop clears an alert when the owner answers a card',t=>{
   const alerts=()=>desktop().c?.tasks.map(t=>t.needs)??[];
   card(-1000,-1500);
   assert.deepEqual(alerts(),['INPUT']);
+  // Opening the chat does not clear a card: it waits for a pick.
+  writeFileSync(join(records,'local_private.json'),JSON.stringify({recordKind:'ccd',cliSessionId:'private',isArchived:false,standingAsk:{at},lastTurnEdgeAt:at,lastFocusedAt:at+5000}));
+  assert.deepEqual(alerts(),['INPUT']);
   card(1000,500);
   assert.deepEqual(alerts(),[]);
 });
@@ -504,6 +507,10 @@ test('Claude Desktop flags a finished turn whose summary asks the user to act',t
   assert.deepEqual(alerts(),['INPUT:local_private']);
   record({latestUserFrameAt:at+1000});
   assert.deepEqual(alerts(),[]);
+  record({latestUserFrameAt:at-5000,lastFocusedAt:at-100});
+  assert.deepEqual(alerts(),['INPUT:local_private'],'chat opened before the turn ended');
+  record({latestUserFrameAt:at-5000,lastFocusedAt:at+2000});
+  assert.deepEqual(alerts(),[],'opening the chat after the turn counts as seen');
   record({latestUserFrameAt:at-5000,postTurnSummaryFor:'turn-1'});
   assert.deepEqual(alerts(),[]);
   record({latestUserFrameAt:at-5000,postTurnSummary:JSON.stringify({status_category:'completed',needs_action:''})});

@@ -88,7 +88,7 @@ node --test server.test.mjs
 | 대상 | 읽는 위치 | 판단 기준 |
 |---|---|---|
 | Claude 작업 | `~/.claude/sessions`, `~/.claude/projects/*/*.jsonl` | 대화형 세션의 상태, 마지막 메시지와 도구 호출 |
-| Claude 응답요구 | `~/Library/Application Support/Claude/claude-code-sessions` | 열린 질문 카드, 사용자 조치가 적힌 마지막 턴 요약, 권한 요청. 카드 선택이나 새 메시지가 오면 해제합니다. |
+| Claude 응답요구 | `~/Library/Application Support/Claude/claude-code-sessions` | 열린 질문 카드, 사용자 조치가 적힌 마지막 턴 요약, 권한 요청. 카드와 권한 요청은 선택·승인하거나 새 메시지를 보내야 해제합니다. 턴 요약에서 나온 응답요구는 턴이 끝난 뒤 그 대화를 열어 보기만 해도 해제합니다. |
 | Codex | `~/.codex/sessions` | 작업 시작·완료·중단, 메시지와 도구 호출, `request_user_input` 대기 |
 | Gemini | `~/.gemini/antigravity-cli/log` | Gemini 모델로 실행한 `agy` 인쇄 모드의 요청과 종료 |
 | 위임 | `~/.claude/projects/*/*.jsonl`(최근 72시간) | Bash로 실행한 `codex exec`, `codex review`, `agy -p` |

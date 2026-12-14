@@ -173,16 +173,17 @@ function desktopAsks(home,cache,seen,now){
         const {mtimeMs,size,ino}=statSync(path);
         let item=cache.get(path);
         if(!item||item.mtimeMs!==mtimeMs||item.size!==size||item.ino!==ino){
-          const {recordKind,isArchived,cliSessionId,standingAsk,postTurnSummary,postTurnSummaryFor,lastAssistantUuid,lastTurnEdgeAt,latestUserFrameAt}=JSON.parse(readFileSync(path,'utf8'));
+          const {recordKind,isArchived,cliSessionId,standingAsk,postTurnSummary,postTurnSummaryFor,lastAssistantUuid,lastTurnEdgeAt,latestUserFrameAt,lastFocusedAt}=JSON.parse(readFileSync(path,'utf8'));
           item={mtimeMs,size,ino};
           if(recordKind==='ccd'&&isArchived===false&&typeof cliSessionId==='string'&&cliSessionId){
             item.log=cliSessionId+'.jsonl';
             item.id=file.name.slice(0,-5);
             item.at=standingAsk?.at;
             // The app's summary of the latest turn names an action for the user, and no message came after that turn.
+            // Opening the chat after the turn ended counts as seen. Cards and permission prompts stay until answered.
             let summary;
             try{summary=typeof postTurnSummary==='string'?JSON.parse(postTurnSummary):postTurnSummary}catch{}
-            if(summary?.needs_action&&postTurnSummaryFor&&postTurnSummaryFor===lastAssistantUuid&&!(latestUserFrameAt>=lastTurnEdgeAt))item.wait=lastTurnEdgeAt;
+            if(summary?.needs_action&&postTurnSummaryFor&&postTurnSummaryFor===lastAssistantUuid&&!(latestUserFrameAt>=lastTurnEdgeAt)&&!(lastFocusedAt>=lastTurnEdgeAt))item.wait=lastTurnEdgeAt;
           }
           cache.set(path,item);
         }
